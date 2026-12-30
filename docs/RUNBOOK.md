@@ -31,6 +31,18 @@ PROJECT=my-project NAME=dory-v6e bash scripts/create_tpu_vm.sh
 - The script tries several zones until one has capacity. v6e capacity is often short, so it can take a while.
 - Then connect with the `ssh` line it prints: `gcloud compute tpus tpu-vm ssh dory-v6e --zone <zone>`.
 
+**When no zone has capacity, queue for it.** Do this in several zones at once:
+```bash
+for z in europe-west4-a us-east5-a us-central1-a; do
+  gcloud alpha compute tpus queued-resources create dory-q-$z --node-id dory-v6e-$z --zone $z \
+    --accelerator-type v6e-4 --runtime-version tpu-ubuntu2204-base
+done
+gcloud alpha compute tpus queued-resources list --zone <zone>   # repeat per zone
+```
+- Newer gcloud versions also accept the command without `alpha`.
+- **Wait for ACTIVE before you cancel the others.** A request in PROVISIONING is not a VM yet, and one did not come up on 2026-12-29.
+- Then delete the other requests (`queued-resources delete <id> --zone <zone> --force`). Each one that comes up bills like a VM.
+
 ## 4. Set up the VM (about 15 minutes)
 On the VM:
 ```bash

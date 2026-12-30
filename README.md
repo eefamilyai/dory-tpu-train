@@ -34,5 +34,6 @@ requirements-tpu.lock   exact package set of the working VM (Python 3.12, torch 
 - Layout: 14 input layers, 24 recurrent layers looped 1-4 times per step, 14 output layers.
 - Training updates one 170M-parameter layer group at a time, rotating every 40 steps. It uses the model's own weights; no LoRA.
 - Weights are not included. Download the base model from Hugging Face; its own licence applies.
+- **Data** streams from public Hugging Face datasets at train time; none is included. Some sources in the mix are licensed for non-commercial use only. See the licence notes in [docs/RESEARCH.md](docs/RESEARCH.md) section 4.4 before using the result commercially.
 
 Written by Claude (Anthropic) and DeepSeek, working together on the run.

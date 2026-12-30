@@ -48,3 +48,21 @@ Each of these cost real money or time once. Read this list before the next run.
     - Mix v2 adds 17% Chinese, books, dialogue and teaching text. Re-run `tools/forget_check.py` after long runs.
 
 11. **Change a running job only at a save**, one change at a time, with a written fallback. Saves happen every 30 minutes, so a pause costs ~5 minutes plus ~15 minutes of slower compile steps.
+
+12. **Use TorchTPU, not torch_xla.** torch_xla is deprecated for this path. Its graph compiles took up to ~50 minutes per shape.
+
+13. **Avoid eager recompiles:**
+    - Every new shape or index pattern compiles a new program. Indexing in a Python loop over positions compiled once per index.
+    - Keep the sequence length a multiple of 128 and the shapes fixed.
+    - Don't pull Python scalars out of device tensors every step (`.item()`): each one syncs, and the old loop leaked them.
+
+14. **The delta rule was the bottleneck:**
+    - On v6e, `torch.linalg.solve_triangular` in the plain PyTorch delta rule took ~25 ms of each GDP layer's ~31 ms forward.
+    - A Pallas kernel was the fix: first GDN-2, now the exact grouped kernel (`train/gdn_grouped.py`).
+
+15. **Live profiling without stopping training:** rank 0 serves the profiler on port 9012 (`DORY_PROFILER_PORT`). Capture with `python -m jax.collect_profile 9012 6000 --log_dir /tmp/dory/live`, then read it with `tools/xp_hlo.py`, `tools/xp_fmt.py` and `tools/xp_timeline.py`.
+
+## Cost notes
+- v6e-4 on demand: about US$10.80 per hour (europe-west4, December 2026), billed while the VM exists.
+- About US$40 went on trial and error that reading the docs first would have avoided (lesson 1).
+- A pause at a save costs ~5 minutes of training plus ~15 minutes at lower speed while kernels recompile. Batch changes into one pause where you can.
