@@ -478,6 +478,13 @@ Greedy replies to MMLU prompts:
 - Billing switched off at ~13:35 UTC (`billingEnabled: false`). The VM has been unreachable since, and the final model is probably lost.
 - The 50.3M-token checkpoint, which the owner kept a copy of, is the start point for the next run.
 
+### 4.10 Long context (2026-12-31)
+- **Facts** (model card): pre-trained on 7T tokens at 8K, then a 50B-token context extension at 256K, then long-context SFT (RULER 256K, MRCR 200K) and long-context RL. The attention layers use no position embedding, so short training can't break the architecture, only wear the skill down.
+- **Our runs train at 1,024 tokens.** 256K training doesn't fit on a v6e-4: one sequence needs ~1.6 GB of saved activations per layer pass, ~200 GB with loops, against 128 GB on all 4 chips. It would also be slow (~10M tokens an hour, ~0.02% of NVIDIA's extension).
+- **Risk:** in PRISM (arXiv 2603.17074), extra short training dropped a model's 128K score from 59 to 6.5. A linear merge back toward the base recovered 42, and an attention-only merge 38.
+- **Plan (owner decision 2026-12-31):** keep the 1K run. At the end, blend only the long-range weights toward the released model (`tools/blend_longctx.py`, attention q/k/v/o plus delta-rule A_log/dt_bias/a_proj/b_proj/conv1d, ~5% of the weights), and pick the blend with `tools/recall_check.py` (pass-key recall at 4K-32K) and the letter quiz.
+- **Not adopted (review sent to DeepSeek):** the v4 draft (long-context tasks at 4K, middle-truncated). Cutting the middle of long-doc QA keeps answers whose evidence was removed, which trains the model to answer without support. At 4K almost no long example fits whole.
+
 ## 5. Tools and how to rerun
 - **Live profile** (no pause): `python -m jax.collect_profile 9012 6000 --log_dir /tmp/dory/live --no_perfetto_link`. Then run `xp_hlo.py`, `xp_fmt.py` and `xp_timeline.py` on the newest `*.xplane.pb`. Rank 0 serves the profiler on port 9012 (`DORY_PROFILER_PORT`).
 - **Same-step A/B of two runs:** `python /tmp/dory/grp_ab.py`.
