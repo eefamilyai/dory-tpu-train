@@ -1,6 +1,6 @@
 """task benchmark, released Dory 2.0 4B vs trained weights. Multiple choice, scored like
 train_torchtpu.evaluate(): chat prompt, "Answer with only the letter.", argmax over the letter tokens,
-loops=2, exact torch delta rule on CPU. ARC-Challenge test + MMLU test (seed-0 shuffles).
+loops=2 (or $MCQ_LOOPS, 1-4: compare loop counts), exact torch delta rule on CPU. ARC-Challenge test + MMLU test (seed-0 shuffles).
   TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu python mcq_check.py WHICH N [trainer_state.pt]     WHICH = base | trained
 Writes /tmp/dory/mcq_<WHICH>.json, or $MCQ_OUT."""
 import json
@@ -19,6 +19,7 @@ from datasets import load_dataset  # noqa: E402
 from transformers import PreTrainedTokenizerFast  # noqa: E402
 
 WHICH, N = sys.argv[1], int(sys.argv[2])
+LOOPS = int(os.environ.get("MCQ_LOOPS", "2"))
 BASE = "/workspace/base"
 STATE = sys.argv[3] if len(sys.argv) > 3 else "/workspace/out/trainer_state.pt"
 cfg = json.load(open(f"{BASE}/tokenizer_config.json", encoding="utf-8"))
@@ -53,12 +54,12 @@ if WHICH == "trained":
     step_tokens = {"step": int(st["step"]), "tokens": int(st["tokens"])}
     del st
 print(info, flush=True)
-res = {"which": WHICH, "info": info, "n": N, **(step_tokens if WHICH == "trained" else {})}
+res = {"which": WHICH, "info": info, "n": N, "loops": LOOPS, **(step_tokens if WHICH == "trained" else {})}
 with torch.no_grad():
     for name, items in sets.items():
         right, t0 = 0, time.time()
         for i, (ids, choices, answer) in enumerate(items):
-            hidden = model(torch.tensor([ids]), loops=2)
+            hidden = model(torch.tensor([ids]), loops=LOOPS)
             logits = model.logits(hidden[:, len(ids) - 1])[0]
             right += int(int(logits[choices].argmax()) == answer)
             if (i + 1) % 25 == 0:

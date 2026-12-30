@@ -4,6 +4,7 @@ Continued pretraining of **Dory 2.0 4B** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4
 
 - **Start here:** [docs/RUNBOOK.md](docs/RUNBOOK.md), from a fresh Google account to training, export and cleanup.
 - **What we learned:** [docs/LESSONS.md](docs/LESSONS.md).
+- **Next (plan, not run yet):** loop distillation and RL in [docs/RL_PLAN.md](docs/RL_PLAN.md).
 - **The detail:** [docs/RESEARCH.md](docs/RESEARCH.md), with profiles, kernel accuracy, benchmarks and data mix.
 
 ## Speed on a v6e-4 (8192 tokens per optimizer step, seq 1024)
