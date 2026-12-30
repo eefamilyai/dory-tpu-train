@@ -447,6 +447,13 @@ Greedy replies to MMLU prompts:
 - Render dialogue sources (chat, zh_chat, eq) with the tokenizer's chat template.
 - Keep a small multiple-choice eval running, e.g. 50 items every save on CPU.
 
+### 4.8 End of the run (2026-12-30)
+- Training stopped at the 12:22 save: step 82,985, 528.9M tokens.
+- The merged model was built on the VM (`/workspace/final`, 8.2 GB). Only its small files reached the bucket: the VM's service account could not write (LESSONS 21), and the Cloud Shell relay ran at ~100 KB/s (LESSONS 23).
+- The bucket turned out to be public (`allUsers` read), so the model was not uploaded there.
+- Billing switched off at ~13:35 UTC (`billingEnabled: false`). The VM has been unreachable since, and the final model is probably lost.
+- The 50.3M-token checkpoint, which the owner kept a copy of, is the start point for the next run.
+
 ## 5. Tools and how to rerun
 - **Live profile** (no pause): `python -m jax.collect_profile 9012 6000 --log_dir /tmp/dory/live --no_perfetto_link`. Then run `xp_hlo.py`, `xp_fmt.py` and `xp_timeline.py` on the newest `*.xplane.pb`. Rank 0 serves the profiler on port 9012 (`DORY_PROFILER_PORT`).
 - **Same-step A/B of two runs:** `python /tmp/dory/grp_ab.py`.

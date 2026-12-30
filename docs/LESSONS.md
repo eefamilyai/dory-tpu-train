@@ -98,6 +98,11 @@ Each of these cost real money or time once. Read this list before the next run.
 
 23. **Cloud Shell is not a transfer path.** Streaming a file VM → Cloud Shell → bucket ran at ~100 KB/s. Move data VM → bucket directly.
 
+24. **Know when the credits run out, and export before then.**
+    - On 2026-12-30 the project's billing switched off at ~13:35 UTC, an hour after training stopped. Every gcloud call returned `PERMISSION_DENIED … check billing account`, and the TPU VM could no longer be reached.
+    - The final model was still only on the VM's disk, because of lesson 21.
+    - Watch the remaining credit in the Billing console during the run, export (`scripts/export.sh`) as soon as training stops, and do benchmark-only work afterwards, not before.
+
 ## Cost notes
 - v6e-4 on demand: about US$10.80 per hour (europe-west4, December 2026), billed while the VM exists.
 - About US$40 went on trial and error that reading the docs first would have avoided (lesson 1).
