@@ -10,7 +10,8 @@ Drafted 2026-12-31 by Claude and DeepSeek for the owner. Nothing here has run ye
 
 ## Phase 0: measure first (CPU, free)
 - **Loop gap.** Quiz the final model at loops 1, 2 and 4: `MCQ_LOOPS=1 python tools/mcq_check.py trained 100 <state>`. If 1 loop already scores close to 4, phase 2 isn't worth its compute.
-- **Long context.** Run `tools/recall_check.py` on the released model and the final model (RUNBOOK, "Keep the 256K context").
+  - First result (step 32,077, same 100+100 items): 1 loop ARC 0.67 / MMLU 0.63, 2 loops 0.82 / 0.72, 4 loops 0.88 / 0.70. The gap is large, so phase 2 stays in. Still to do: the released model at 1 loop, to see how much of the gap is by design.
+- **Long context.** Run `tools/recall_check.py --task multikey` on the released model and the final model (RUNBOOK, "Keep the 256K context"). The pass-key task was saturated (6/6 at 4K-32K for both models at step 37,739).
 
 ## Phase 1: finish pretraining (current account)
 Run to the end, blend only the long-range weights (`tools/blend_longctx.py`), pick the blend by recall and quiz, then export.

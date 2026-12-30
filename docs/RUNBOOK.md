@@ -162,14 +162,17 @@ Before exporting, check that long context survived (next section).
 Dory 2.0 was extended to 256K tokens (50B tokens at 256K, then long-context SFT and RL). Our runs train at 1,024 tokens, which a single v6e-4 can't change: one 256K sequence would need roughly 200 GB of saved activations. Training that short can wear down long-range recall (PRISM, arXiv 2603.17074, saw a 128K score fall from 59 to 6.5), so at the end:
 1. See how far the long-range weights moved: `python tools/blend_longctx.py --state /workspace/out/last_good_state.pt --drift-only`.
 2. Write blends that reset only those weights partway toward the released model (`--alpha 0.5`, `0.7`, `1.0`; `--set attn+gates` = the 6 attention layers plus the delta-rule memory controls, about 5% of the weights). Every other trained weight is kept. Each file is ~6.6 GB in `/workspace/blend/`.
-3. Score the released model, the save and each blend on pass-key recall, and quiz each blend:
+3. Score the released model, the save and each blend on many-key recall, and quiz each blend:
 ```bash
 TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu taskset -c 120-149 nice -n 19 ~/venv312/bin/python tools/recall_check.py \
-  base /workspace/out/last_good_state.pt /workspace/blend/blend_attn+gates_a0.70.pt --lengths 4096,16384,32768
+  base /workspace/out/last_good_state.pt /workspace/blend/blend_attn+gates_a0.70.pt \
+  --task multikey --lengths 4096,16384 --depths 0.1,0.3,0.5,0.7,0.9 --per-depth 2
 TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu ~/venv312/bin/python tools/mcq_check.py trained 100 /workspace/blend/blend_attn+gates_a0.70.pt
 ```
-4. Keep the blend that brings recall back to the released level while keeping the quiz score, and export that one (`merge_state.py --state <blend>`).
-- `recall_check.py` scores the reply teacher-forced (no generation code needed). Costs on 30 CPU cores are estimates: ~0.5 min per sample at 4K, ~2 min at 16K, ~5 min at 32K.
+4. Keep the blend that brings recall (key_logp first, then key_acc) back to the released level while keeping the quiz score, and export that one (`merge_state.py --state <blend>`).
+- `recall_check.py` scores the reply teacher-forced (no generation code needed). Measured on 30 CPU cores: ~40 s per sample at 4K, ~160-300 s at 16K, ~330 s at 32K.
+- Use `--task multikey`, not the default pass key. On 2026-12-31 the released model and a 158M-token save both scored 6/6 on the pass key at 4K, 16K and 32K, with the answer at near-certain probability, so that test can't show damage at these lengths. The many-key task fills the context with look-alike key/number lines (RULER's many-key needle test) and leaves headroom at 4K-16K.
+- Give each run its own `RECALL_OUT` and check `pgrep -af recall_check` first: two runs writing one file overwrite each other.
 
 ```bash
 BUCKET=gs://my-dory-ckpt bash scripts/export.sh
