@@ -23,6 +23,9 @@ CPU only, at low priority, so training keeps running. Measured on 30 cores, loop
 6 samples per length): 4K ~40 s per sample, 16K ~160-300 s, 32K ~330 s.
 Writes /tmp/dory/recall_check.json (or $RECALL_OUT) after every model, so partial results survive.
 Use a different $RECALL_OUT per run: two runs writing one file overwrite each other.
+Samples depend only on seed, task, length, depths and per-depth, so runs with different --lengths
+lists score the same items at a length they share. (Up to commit d3ba668 one generator ran across
+all lengths, so those runs' items at a length depended on the lengths before it.)
 """
 import argparse
 import json
@@ -149,9 +152,11 @@ def main():
     tok = load_tokenizer(a.base)
     lengths = [int(x) for x in a.lengths.split(",")]
     depths = [float(x) for x in a.depths.split(",")]
-    rng = random.Random(a.seed)  # same samples for every model
     make = TASKS[a.task]
-    samples = {L: [make(tok, L, d, rng) for d in depths for _ in range(a.per_depth)] for L in lengths}
+    samples = {}
+    for L in lengths:  # one generator per length: the same samples for every model, and for a
+        rng = random.Random(f"{a.seed}:{a.task}:{L}")  # length whatever other lengths are run with it
+        samples[L] = [make(tok, L, d, rng) for d in depths for _ in range(a.per_depth)]
     results = {"task": a.task, "lengths": lengths, "depths": depths, "per_depth": a.per_depth, "loops": a.loops, "models": []}
     for which in a.models:
         model, info = load_model(a.base, which)
