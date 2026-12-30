@@ -7,6 +7,7 @@
 # Each new save is copied and quizzed with tools/mcq_check.py (ARC-Challenge + MMLU, N questions
 # each, answer with one letter; CPU, low priority, on cores the trainer does not use, ~10 min).
 #   pass: the copy becomes /workspace/out/last_good_state.pt (and $BUCKET/last_good_state.pt)
+#         and is also kept as $BUCKET/saves/save_step_<step>.pt
 #   fail: ARC or MMLU more than DROP below the baseline. Two fails in a row stop training at once;
 #         resume from last_good_state.pt after fixing the data. Results: /tmp/dory/quiz_log.jsonl
 set -u
@@ -62,6 +63,8 @@ while true; do
     cp $SNAP $GOOD
     say "step $STEP: ARC $A, MMLU $M: pass, kept as last_good_state.pt"
     [ -n "${BUCKET:-}" ] && gcloud storage cp $GOOD $BUCKET/last_good_state.pt 2>&1 | tail -n 1
+    # keep every passing save, so the final pick can compare them (server-side copy, no second upload)
+    [ -n "${BUCKET:-}" ] && gcloud storage cp $BUCKET/last_good_state.pt $BUCKET/saves/save_step_$STEP.pt 2>&1 | tail -n 1
   else
     fails=$((fails + 1))
     say "step $STEP: ARC $A, MMLU $M: BELOW baseline ($BA, $BM) - $DROP (fail $fails of 2)"

@@ -109,6 +109,9 @@ Each of these cost real money or time once. Read this list before the next run.
 
 26. **Give every job that streams from the Hub a token, benchmarks included.** A benchmark without one got rate-limited and stalled for minutes, so its timings were useless. `bench_run.sh` now refuses to run without a token, and `launch.sh` warns.
 
+27. **Keep every save that passes the quiz, not just the latest.** quiz_guard used to overwrite one `last_good_state.pt`, and bucket versioning was off. When the quiz later drifted down (ARC 0.85 at step 54,270 to 0.79 at 65,585), the better saves were already gone. `quiz_guard.sh` now also copies each passing save to `$BUCKET/saves/save_step_<step>.pt`. At the end, quiz the final save and the best earlier ones on more items (n=500), and pick from those.
+28. **Guard long jobs against a second copy.** Twice, an identical CPU job started ~15 minutes after the first, apparently a timed-out launch call being retried. Both wrote the same output file and split the same cores. Launch with `flock -n /tmp/dory/<name>.lock`, check `pgrep -af <script>` first, and give every run its own output path.
+
 ## Cost notes
 - v6e-4 on demand: about US$10.80 per hour (europe-west4, December 2026), billed while the VM exists.
 - About US$40 went on trial and error that reading the docs first would have avoided (lesson 1).
