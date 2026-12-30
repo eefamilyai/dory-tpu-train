@@ -18,6 +18,7 @@ Continued pretraining of **Dory 2.0 4B** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4
 - These are medians normalised to the average loop mix, after the compile warmup (`tools/speed_norm.py`).
 - At 2 loops on free chips the final setting runs ~12.5k tok/s between layer-group switches, with the chips **98% busy** (`scripts/bench_series.sh`).
 - The next gains are inside the kernel: value-head padding and layout copies (docs/RESEARCH.md 3.3c).
+- **Prepared, not yet tested on a TPU:** unpadded GDN kernels via a small tokamax patch (`scripts/nopad_test.sh`, docs/RUNBOOK.md "Optional: unpadded GDN kernels"). Guess: 8-15% faster.
 
 ## What the 2026-12-30 run produced: read before training again
 | test (CPU, exact delta rule) | released model | after 50M tokens (Kaggle) | after 529M tokens (TPU) |

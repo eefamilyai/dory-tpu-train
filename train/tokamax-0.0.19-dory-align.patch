@@ -1,0 +1,286 @@
+diff --git a/tokamax/_src/ops/kda/pallas_mosaic_tpu_bwd_kernel.py b/tokamax/_src/ops/kda/pallas_mosaic_tpu_bwd_kernel.py
+index 0b5603d..a7e281f 100644
+--- a/tokamax/_src/ops/kda/pallas_mosaic_tpu_bwd_kernel.py
++++ b/tokamax/_src/ops/kda/pallas_mosaic_tpu_bwd_kernel.py
+@@ -31,6 +31,7 @@ from jax.experimental.pallas import tpu as pltpu
+ import jax.numpy as jnp
+ from jaxtyping import Array, Float, Int  # pylint: disable=g-multiple-import,g-importing-member
+ from tokamax._src import jaxtyping
++from tokamax._src.ops.kda import _dory_align
+ from tokamax._src.ops.kda.common import (
+     chunk_gated_delta_rule_fwd_h,
+     estimate_mini_batch,
+@@ -3034,8 +3035,12 @@ def compute_local_cp_bwd_summary(
+         jnp.broadcast_to(jnp.eye(K, dtype=jnp.float32), (B, H, K, K)),
+     )
+ 
+-  K_PADSIZE = int(align_up(K, 128))
+-  V_ALIGNED = int(align_up(V, 128))
++  K_PADSIZE = _dory_align.pad_k(K)
++  V_ALIGNED = _dory_align.pad_v(V)
++  # VMEM / flops estimates stay at upstream's 128-lane sizes: Mosaic pads lanes
++  # in VMEM anyway, and this keeps MB identical to upstream.
++  K_VMEM = int(align_up(K, 128))
++  V_VMEM = int(align_up(V, 128))
+   q_elem = jnp.dtype(qg.dtype).itemsize
+   do_elem = jnp.dtype(do.dtype).itemsize
+   gk_elem = jnp.dtype(gk.dtype).itemsize
+@@ -3043,11 +3048,11 @@ def compute_local_cp_bwd_summary(
+       2
+       * BT
+       * (
+-          3 * K_PADSIZE * q_elem
+-          + 2 * V_ALIGNED * do_elem
++          3 * K_VMEM * q_elem
++          + 2 * V_VMEM * do_elem
+           + GW * gk_elem
+       )
+-      + 3 * (K_PADSIZE * V_ALIGNED + K_PADSIZE * K_PADSIZE) * 4
++      + 3 * (K_VMEM * V_VMEM + K_VMEM * K_VMEM) * 4
+   )
+   MB = estimate_mini_batch(per_head, H)
+ 
+@@ -3109,7 +3114,7 @@ def compute_local_cp_bwd_summary(
+   ]
+   total_chunks = H * B * NT
+   cost = pl.CostEstimate(
+-      flops=total_chunks * BT * K_PADSIZE * (6 * V_ALIGNED + 4 * K_PADSIZE),
++      flops=total_chunks * BT * K_VMEM * (6 * V_VMEM + 4 * K_VMEM),
+       transcendentals=total_chunks * gw_block,
+       bytes_accessed=sum(
+           int(x.size) * jnp.dtype(x.dtype).itemsize for x in call_args
+@@ -3431,25 +3436,29 @@ def compute_gdn_local_cp_bwd_summary(
+   assert act_source is not None
+   act_dtype = act_source.dtype
+ 
+-  K_PADSIZE = int(align_up(K, 128))
+-  V_ALIGNED = int(align_up(V, 128))
++  K_PADSIZE = _dory_align.pad_k(K)
++  V_ALIGNED = _dory_align.pad_v(V)
++  # VMEM / flops estimates stay at upstream's 128-lane sizes: Mosaic pads lanes
++  # in VMEM anyway, and this keeps MB identical to upstream.
++  K_VMEM = int(align_up(K, 128))
++  V_VMEM = int(align_up(V, 128))
+   interpret = get_interpret()
+   can_native_qkv_do = (
+-      K == K_PADSIZE and V == V_ALIGNED and BT % 8 == 0 and not interpret
++      K % 128 == 0 and V % 128 == 0 and BT % 8 == 0 and not interpret
+   )
+ 
+   act_elem = jnp.dtype(act_dtype).itemsize
+   akk_bytes = 4 if (two_pass_bf16 or act_dtype == jnp.float32) else act_elem
+   io_bytes = 2 * (
+-      (2 * BT * K_PADSIZE + BT * V_ALIGNED) * act_elem
++      (2 * BT * K_VMEM + BT * V_VMEM) * act_elem
+       + 2 * BT * 4
+       + BT * BT * akk_bytes
+-      + (K_PADSIZE * V_ALIGNED + K_PADSIZE * K_PADSIZE) * 4
++      + (K_VMEM * V_VMEM + K_VMEM * K_VMEM) * 4
+   )
+   scratch_bytes = (
+-      2 * (K_PADSIZE * V_ALIGNED + K_PADSIZE * K_PADSIZE)
+-      + 4 * BT * K_PADSIZE
+-      + 2 * BT * V_ALIGNED
++      2 * (K_VMEM * V_VMEM + K_VMEM * K_VMEM)
++      + 4 * BT * K_VMEM
++      + 2 * BT * V_VMEM
+       + (6 if akk is None else 2) * BT * BT
+   ) * 4
+   per_head = io_bytes + scratch_bytes
+@@ -3618,7 +3627,7 @@ def compute_gdn_local_cp_bwd_summary(
+       2 if two_pass_bf16 and act_dtype == jnp.bfloat16 else 0
+   )
+   tri_flops = 0 if has_akk_in else 2 * tri_inv_matmuls * BT * BT * BT
+-  qk_kk_flops = ((2 if has_akk_in else 4) * BT * BT * K_PADSIZE) // gqa_repeats
++  qk_kk_flops = ((2 if has_akk_in else 4) * BT * BT * K_VMEM) // gqa_repeats
+   if aliased_qkv:
+     assert qkv_conv is not None
+     in_bytes = int(B * T * 2 * q_size) * jnp.dtype(qkv_conv.dtype).itemsize
+@@ -3641,9 +3650,9 @@ def compute_gdn_local_cp_bwd_summary(
+   cost = pl.CostEstimate(
+       flops=total_chunks
+       * (
+-          BT * K_PADSIZE * (6 * V_ALIGNED + 4 * K_PADSIZE + 2 * BT)
++          BT * K_VMEM * (6 * V_VMEM + 4 * K_VMEM + 2 * BT)
+           + qk_kk_flops
+-          + 2 * BT * BT * V_ALIGNED
++          + 2 * BT * BT * V_VMEM
+           + tri_flops
+       ),
+       transcendentals=total_chunks * (BT * BT + 3 * BT),
+diff --git a/tokamax/_src/ops/kda/pallas_mosaic_tpu_fwd_kernel.py b/tokamax/_src/ops/kda/pallas_mosaic_tpu_fwd_kernel.py
+index 1ebd7c8..23a16c1 100644
+--- a/tokamax/_src/ops/kda/pallas_mosaic_tpu_fwd_kernel.py
++++ b/tokamax/_src/ops/kda/pallas_mosaic_tpu_fwd_kernel.py
+@@ -41,6 +41,7 @@ from tokamax._src.ops.kda.cp_utils import (
+     cp_canonicalize_packed_segment_ids,
+     cp_shift_right,
+ )
++from tokamax._src.ops.kda import _dory_align
+ from tokamax._src.ops.kda.pallas_mosaic_tpu_types import GdnResiduals
+ from tokamax._src.ops.kda.pallas_mosaic_tpu_types import KdaResiduals
+ from tokamax._src.ops.kda.utils import (
+@@ -232,12 +233,13 @@ def _pre_process_pallas(
+   assert T_local % BT == 0
+   assert K <= 256, "pre_process does not support K > 256"
+ 
+-  K_PADSIZE = int(align_up(K, 128))
+-  V_ALIGNED = int(align_up(V, 128))
++  K_PADSIZE = _dory_align.pad_k(K)  # Dory: was align_up(K, 128)
++  V_ALIGNED = _dory_align.pad_v(V)  # Dory: was align_up(V, 128)
++  K_VMEM, V_VMEM = _dory_align.physical(K), _dory_align.physical(V)
+ 
+   # ── Auto MB: maximise VMEM utilisation ──
+   # scratch per head: h_acc [K, V] + m_acc [K, K], all fp32.
+-  per_head_scratch = (K_PADSIZE * V_ALIGNED + K_PADSIZE * K_PADSIZE) * 4
++  per_head_scratch = (K_VMEM * V_VMEM + K_VMEM * K_VMEM) * 4
+   MB = estimate_mini_batch(per_head_scratch, H)
+ 
+   # ── Pad K/V then T (reserve trailing BT for safe gather) ──
+@@ -2134,8 +2136,12 @@ def chunk_kda_fwd_h_o_varlen(
+   assert K <= 256, "current kernel does not support K > 256."
+ 
+   hw = get_tpu_limits()
+-  K_PADSIZE = int(align_up(K, hw.block_align_major))
+-  V_ALIGNED = int(align_up(V, hw.block_align_major))
++  # Dory: HBM padding is switchable (_dory_align); VMEM estimates keep the lane-padded sizes,
++  # which is what Mosaic really allocates, so mini_batch stays as upstream.
++  K_PADSIZE = _dory_align.pad_k(K, hw.block_align_major)
++  V_ALIGNED = _dory_align.pad_v(V, hw.block_align_major)
++  K_VMEM = int(align_up(K, hw.block_align_major))
++  V_VMEM = int(align_up(V, hw.block_align_major))
+ 
+   # ---- auto-compute mini-batch (MB) to maximise VMEM utilisation ----
+   if mini_batch is None:
+@@ -2144,18 +2150,18 @@ def chunk_kda_fwd_h_o_varlen(
+     o_elem = q_elem if native_out_layout else 4
+     # scratch per head: h_state[K_PADSIZE*V_ALIGNED] in f32 + i/o buffers
+     in_bytes = (
+-        BT * K_PADSIZE * q_elem // gqa_repeats
+-        + (2 * BT * K_PADSIZE + BT * V_ALIGNED + BT * BT) * wy_elem
++        BT * K_VMEM * q_elem // gqa_repeats
++        + (2 * BT * K_VMEM + BT * V_VMEM + BT * BT) * wy_elem
+         + BT
+-        * (K_PADSIZE if gk.shape[-1] == K else 1)
++        * (K_VMEM if gk.shape[-1] == K else 1)
+         * jnp.dtype(gk.dtype).itemsize
+     )
+     out_bytes = (
+-        BT * V_ALIGNED * o_elem
+-        + (K_PADSIZE * V_ALIGNED * wy_elem if store_h else 0)
+-        + (BT * V_ALIGNED * wy_elem if store_v_new else 0)
++        BT * V_VMEM * o_elem
++        + (K_VMEM * V_VMEM * wy_elem if store_h else 0)
++        + (BT * V_VMEM * wy_elem if store_v_new else 0)
+     )
+-    scratch_bytes = K_PADSIZE * V_ALIGNED * 4  # float32 accumulator
++    scratch_bytes = K_VMEM * V_VMEM * 4  # float32 accumulator
+     per_head = in_bytes + out_bytes + scratch_bytes
+     MB = estimate_mini_batch(per_head, H, multiple_of=gqa_repeats)  # pylint: disable=invalid-name
+   else:
+@@ -2240,6 +2246,9 @@ def chunk_kda_fwd_h_o_varlen(
+   # Output specs.
+   if native_out_layout:
+     assert V == V_ALIGNED, f"native_out_layout requires aligned V={V}"
++    assert (MB * V) % 128 == 0 or MB == H, (
++        f"native_out_layout needs mini_batch*V={MB * V} to be a multiple of 128"
++    )
+     o_spec = pl.BlockSpec(
+         [1, BT, MB * V],
+         index_map=lambda h, b, c, *_: (b, c, h),
+@@ -2538,13 +2547,14 @@ def compute_local_cp_fwd_summary(
+         jnp.broadcast_to(jnp.eye(K, dtype=jnp.float32), (B, H, K, K)),
+     )
+ 
+-  K_PADSIZE = int(align_up(K, 128))
+-  V_ALIGNED = int(align_up(V, 128))
++  K_PADSIZE = _dory_align.pad_k(K)  # Dory: was align_up(K, 128)
++  V_ALIGNED = _dory_align.pad_v(V)  # Dory: was align_up(V, 128)
++  K_VMEM, V_VMEM = _dory_align.physical(K), _dory_align.physical(V)
+   act_elem = jnp.dtype(kg.dtype).itemsize
+   gk_elem = jnp.dtype(gk.dtype).itemsize
+   per_head = (
+-      2 * BT * (2 * K_PADSIZE * act_elem + V_ALIGNED * act_elem + GW * gk_elem)
+-      + 3 * (K_PADSIZE * V_ALIGNED + K_PADSIZE * K_PADSIZE) * 4
++      2 * BT * (2 * K_VMEM * act_elem + V_VMEM * act_elem + GW * gk_elem)
++      + 3 * (K_VMEM * V_VMEM + K_VMEM * K_VMEM) * 4
+   )
+   MB = estimate_mini_batch(per_head, H)
+ 
+@@ -2588,7 +2598,7 @@ def compute_local_cp_fwd_summary(
+   ) + [kg_t, w_t, u_t, gk_t]
+   total_chunks = H * B * NT
+   cost = pl.CostEstimate(
+-      flops=total_chunks * 4 * BT * K_PADSIZE * (V_ALIGNED + K_PADSIZE),
++      flops=total_chunks * 4 * BT * K_VMEM * (V_VMEM + K_VMEM),
+       transcendentals=total_chunks * gw_block,
+       bytes_accessed=sum(
+           int(x.size) * jnp.dtype(x.dtype).itemsize for x in call_args
+@@ -3518,7 +3528,9 @@ def chunk_gdn_fwd_custom(
+   can_native_qkv = (
+       K % 128 == 0 and V % 128 == 0 and BT % 8 == 0 and not interpret
+   )
+-  can_native_out = V % 128 == 0 and BT % 8 == 0 and not interpret
++  can_native_out = (
++      (V % 128 == 0 or _dory_align.native_out(V)) and BT % 8 == 0 and not interpret
++  )
+ 
+   if qkv_conv is not None and can_native_qkv:
+     q_intra = k_intra = v_intra = None
+diff --git a/tokamax/_src/ops/kda/_dory_align.py b/tokamax/_src/ops/kda/_dory_align.py
+new file mode 100644
+index 0000000..8ee8d2e
+--- /dev/null
++++ b/tokamax/_src/ops/kda/_dory_align.py
+@@ -0,0 +1,51 @@
++"""Dory patch: how far the KDA / GDN TPU kernels pad the key (K) and value (V) head dims.
++
++Upstream tokamax 0.0.19 always pads K and V up to a multiple of 128 lanes, in HBM, before every
++Pallas call, then slices the results back. Dory 2.0 4B has K=64 and V=32, so per value head the
++recurrent state is computed and stored as 128x128 instead of 64x32 (8x the bytes), and w/kg/u
++are padded copies in HBM (about 11% of device time in pad ops on v6e).
++
++A Pallas TPU block may instead span the full array dim, so K=64 / V=32 blocks are legal
++without padding; whether Mosaic compiles every op in the kernel body at those widths is what
++the TPU test (tools/nopad_check.py) checks.
++
++  TOKAMAX_KDA_ALIGN_K, TOKAMAX_KDA_ALIGN_V
++    128 (default)  upstream behaviour, bit for bit
++    0              no padding: the block spans the real head dim
++    other n        pad up to a multiple of n
++
++Read at trace time, so set them before the first call in the process.
++"""
++import os
++
++
++def _align(name: str, default: int) -> int:
++  return int(os.environ.get(name, str(default)))
++
++
++def _up(x: int, a: int) -> int:
++  return int(x) if a <= 0 else int(-(-int(x) // a) * a)
++
++
++def pad_k(K: int, default: int = 128) -> int:
++  """K_PADSIZE for a key/query head dim K."""
++  return _up(K, _align("TOKAMAX_KDA_ALIGN_K", default))
++
++
++def pad_v(V: int, default: int = 128) -> int:
++  """V_ALIGNED for a value head dim V."""
++  return _up(V, _align("TOKAMAX_KDA_ALIGN_V", default))
++
++
++def physical(x: int) -> int:
++  """Lane-padded size Mosaic really uses in VMEM. Keep VMEM estimates on this."""
++  return _up(x, 128)
++
++
++def native_out(V: int) -> bool:
++  """TOKAMAX_KDA_NATIVE_OUT=1: let the forward state/output kernel write o straight into the
++  [B, T, H*V] layout when V is not a multiple of 128 (needs TOKAMAX_KDA_ALIGN_V=0, and
++  mini_batch * V a multiple of 128, true for Dory since mini_batch is a multiple of 12 and
++  12 * 32 = 384). Saves the f32 [H, B, T, V] output, its transpose and its cast. Default off.
++  """
++  return os.environ.get("TOKAMAX_KDA_NATIVE_OUT", "0") == "1" and pad_v(V) == V

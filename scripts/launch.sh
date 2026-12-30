@@ -8,8 +8,18 @@
 #   ACCUM=1 BATCH=2       same 8192 tokens per step as ACCUM=2 BATCH=1, 1.15x faster (half the host
 #                         dispatches per token; measured live 2026-12-30)
 # Fallback if the bf16 setting misbehaves: replace the last three with DORY_GDN_CHUNK=64 (fp32).
+# Optional, only after tools/nopad_check.py passed on this VM (see RUNBOOK, unpadded GDN kernels):
+#   NOPAD=1               use the patched tokamax (scripts/install_tokamax_patch.sh) with unpadded
+#                         K/V blocks; NOPAD_K / NOPAD_V / NOPAD_NATIVE pick the config that passed
+#                         (defaults 0 0 0 = no K or V padding, upstream output layout)
 set -eu
 cd /workspace/code
+if [ "${NOPAD:-0}" = 1 ]; then
+  [ -d /workspace/code/tokamax_dory/tokamax ] || { echo "run scripts/install_tokamax_patch.sh first"; exit 1; }
+  export PYTHONPATH=/workspace/code/tokamax_dory${PYTHONPATH:+:$PYTHONPATH}
+  export TOKAMAX_KDA_ALIGN_K=${NOPAD_K:-0} TOKAMAX_KDA_ALIGN_V=${NOPAD_V:-0} TOKAMAX_KDA_NATIVE_OUT=${NOPAD_NATIVE:-0}
+  echo "patched tokamax: align K=$TOKAMAX_KDA_ALIGN_K V=$TOKAMAX_KDA_ALIGN_V native_out=$TOKAMAX_KDA_NATIVE_OUT"
+fi
 env DORY_MIX=v2 DORY_FRESH_DATA=1 DORY_GDN_GROUPED=1 \
     DORY_GDN_CHUNK=${DORY_GDN_CHUNK:-128} DORY_GDN_CFG=${DORY_GDN_CFG-two_pass_bf16=1} DORY_GDN_DTYPE=${DORY_GDN_DTYPE-bf16} \
     DEFER_AND_FUSE=1 SEQ=1024 SEQ_MAX=1024 ACCUM=${ACCUM:-1} BATCH=${BATCH:-2} \

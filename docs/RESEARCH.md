@@ -447,6 +447,16 @@ Greedy replies to MMLU prompts:
 - Render dialogue sources (chat, zh_chat, eq) with the tokenizer's chat template.
 - Keep a small multiple-choice eval running, e.g. 50 items every save on CPU.
 
+### 3.4 Unpadded GDN kernels (prepared offline 2026-12-30, untested on TPU)
+- **What:** tokamax 0.0.19 pads K (64) and V (32) to 128 lanes in HBM before every KDA/GDN Pallas call and slices the results back. Seen in the bf16 profile as 11% of device time in pad ops, plus slice copies and a padded per-chunk state residual.
+- **Backward:** Dory's backward (`_fused_dhu_wy_intra_cumsum`) never pads; it takes K/V from the forward's already-sliced residuals, so the 11% pad ops are all in the forward state/output kernel. The patch also covers the two context-parallel backward summaries for consistency (Dory doesn't use them).
+- **Patch:** a copy of tokamax with a switch (`_dory_align.py`): `TOKAMAX_KDA_ALIGN_K/V` = 128 (default, upstream bit for bit) or 0 (the block spans the real head dim, which Pallas allows when a block equals the full array dim).
+  - Only HBM shapes, BlockSpecs, scratch and pads follow the switch. The VMEM and mini-batch estimates keep the lane-padded sizes, because Mosaic still pads 64/32-wide lanes to 128 in VMEM, so mini_batch stays as upstream.
+  - Second opt-in, `TOKAMAX_KDA_NATIVE_OUT=1`: the state/output kernel writes o straight into `[B,T,H*V]` bf16 when V is unpadded. Upstream allows this only when V % 128 == 0. For Dory it works because mini_batch is a multiple of 12 and 12 × 32 = 384. It saves the f32 output, its transpose and its cast.
+- **Expected:** removes the pad and slice copies. The saved state shrinks ~2x, not 8x, because XLA's HBM tiling keeps the 32-wide last dim at 128 lanes. Rough guess 8-15% end to end, if Mosaic lowers every op at 64/32 wide.
+- **Risk:** in-kernel matmuls with N=32 or contraction 64, the `kg` transpose `[BT,64]→[64,BT]`, and lane concatenation of 32-wide pieces (native out). The TPU test tries K-only, V-only and both, so a partial win survives a lowering failure.
+- **Test on TPU** (`scripts/nopad_test.sh`): ~5 min on one chip comparing every config with the upstream path (same math, so the relative difference must be ≤ 1e-5), then a 4-chip A/B with `bench_run.sh` if one config is ≥ 3% faster.
+
 ### 4.8 End of the run (2026-12-30)
 - Training stopped at the 12:22 save: step 82,985, 528.9M tokens.
 - The merged model was built on the VM (`/workspace/final`, 8.2 GB). Only its small files reached the bucket: the VM's service account could not write (LESSONS 21), and the Cloud Shell relay ran at ~100 KB/s (LESSONS 23).

@@ -117,6 +117,26 @@ The released model scores ~0.87 (ARC-Challenge) and ~0.74 (MMLU). Stop and inves
   - a watchdog;
   - a fair speed check that switches back if the change is slower.
 
+### Optional: unpadded GDN kernels (tokamax patch)
+**Untested on TPU as of 2026-12-30.** tokamax 0.0.19 pads Dory's key and value heads (64 and 32) to 128 before its forward state/output kernel (Dory's backward kernel already runs unpadded). The patch `train/tokamax-0.0.19-dory-align.patch` makes that padding a setting, on a copy of tokamax in `/workspace/code/tokamax_dory`; the installed package is not changed. With the variables unset it pads as upstream does.
+
+| variable | value |
+|---|---|
+| `TOKAMAX_KDA_ALIGN_K`, `TOKAMAX_KDA_ALIGN_V` | `128` (default) = upstream, `0` = no padding |
+| `TOKAMAX_KDA_NATIVE_OUT` | `1` = the forward writes its output directly in the final layout (needs `ALIGN_V=0`) |
+
+With training stopped, run the whole test (install, one-chip check, then a 4-chip A/B if the gain is at least 3%):
+```bash
+bash scripts/nopad_test.sh
+```
+Or step by step:
+```bash
+bash scripts/install_tokamax_patch.sh
+TPU_VISIBLE_DEVICES=0 PYTHONPATH=/workspace/code/tokamax_dory ~/venv312/bin/python tools/nopad_check.py
+```
+- `nopad_check.py` compiles each config in its own process, compares the output and all gradients with the 128/128 baseline and writes `/tmp/dory/nopad_check.json`. A config passes as `exact` (relative difference at most 1e-5) or `rounding` (only rare one-step bf16 rounding flips: max difference within 2 bf16 steps, mean difference at most 1e-3). Anything else is `FAIL`.
+- To train with a config that passed: `NOPAD=1 NOPAD_K=0 NOPAD_V=0 NOPAD_NATIVE=0 bash scripts/launch.sh`, with the values `nopad_test.sh` prints.
+
 ## 8. Export the model
 ```bash
 BUCKET=gs://my-dory-ckpt bash scripts/export.sh
