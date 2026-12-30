@@ -1,11 +1,11 @@
-"""Claude: is Dory forgetting? Loss on held-out text from several domains, original model
+"""is Dory forgetting? Loss on held-out text from several domains, original model
 (/workspace/merged) vs current training weights (/workspace/out/trainer_state.pt).
 
 Runs on the VM CPU only (no TPU libraries are loaded), at low priority, while training runs:
   TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu nice -n 19 python forget_check.py [blocks_per_domain]
 Each block is 1024 tokens of documents joined with EOS, evaluated at loops=2, the same way
 train_torchtpu.evaluate() does. None of the held-out sources are read by training as-is.
-Writes /tmp/dory/forget_check.json.
+Writes /tmp/dory/forget_check_base.json.
 """
 import json
 import os
@@ -15,6 +15,7 @@ import time
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 sys.modules["tokamax.experimental.torch_tpu.ops.gdn2"] = None  # keep TPU kernels out: CPU delta rule
 import torch
+os.makedirs("/tmp/dory", exist_ok=True)
 import torch.nn.functional as F
 
 torch.set_num_threads(int(os.environ.get("FC_THREADS", "32")))
@@ -26,7 +27,7 @@ from transformers import PreTrainedTokenizerFast  # noqa: E402
 assert not dory2.USE_GDN2
 NB = int(sys.argv[1]) if len(sys.argv) > 1 else 4
 SEQ = 1024
-MODEL = "/workspace/merged"
+MODEL = os.environ.get("FC_BASE", "/workspace/merged")
 STATE = "/workspace/out/trainer_state.pt"
 
 settings = json.load(open(f"{MODEL}/tokenizer_config.json", encoding="utf-8"))
@@ -112,5 +113,5 @@ print(f"\n{'domain':30s} {'original':>9s} {'current':>9s} {'change':>8s}")
 for name in base:
     print(f"{name:30s} {base[name]:9.4f} {now[name]:9.4f} {now[name] - base[name]:+8.4f}")
 json.dump({"step": step, "tokens": tokens, "blocks_per_domain": NB, "original": base, "current": now},
-          open("/tmp/dory/forget_check.json", "w"), indent=1)
+          open("/tmp/dory/forget_check_base.json", "w"), indent=1)
 print("FORGET_CHECK_DONE", flush=True)

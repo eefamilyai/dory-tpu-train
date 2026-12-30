@@ -61,10 +61,33 @@ def delta_rule_tpu(q, k, v, g, beta, state=None, chunk=32):
     return _GDN2(*args, chunk_size=chunk).to(v.dtype), None
 
 
+# DORY_FROZEN_CACHE=1 (2026-12-30): keep the fp32 copy of each frozen small weight (conv, gate, norm)
+# instead of converting it on every call, one traced op less each. Trainable weights (requires_grad)
+# are never cached; the trainer clears the cache whenever the trained group changes (frozen weights
+# only change then). Output is bit-identical (tools/fc_smoke.py); no speed change at BATCH=2, where
+# the chips are already 98% busy. Kept as an option for host-bound settings.
+_FCACHE = {} if os.environ.get("DORY_FROZEN_CACHE") == "1" else None
+
+
+def as_float(p):
+    if _FCACHE is None or p.requires_grad:
+        return p.float()
+    t = _FCACHE.get(id(p))
+    if t is None:
+        with torch.no_grad():
+            t = _FCACHE[id(p)] = p.float()
+    return t
+
+
+def clear_float_cache():
+    if _FCACHE is not None:
+        _FCACHE.clear()
+
+
 def rms_norm(x, weight=None, eps=1e-5):
     x = x.float()
     x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
-    return x if weight is None else x * weight.float()
+    return x if weight is None else x * as_float(weight)
 
 
 class Linear(nn.Module):
@@ -207,7 +230,7 @@ class GDP(nn.Module):
         m, H, sv, hk, sk = self.m, self.H, self.sv, self.hk, self.sk
         mixed = torch.cat([self.v_proj(x), self.k_proj(x), self.q_proj(x)], -1).transpose(1, 2)
         mixed = F.conv1d(F.pad(mixed, (self.conv_width - 1, 0)),
-                         self.conv1d.weight.float(), groups=self.cd)
+                         as_float(self.conv1d.weight), groups=self.cd)
         mixed = F.silu(mixed).transpose(1, 2)
         v, k, q = mixed.split([m * self.vd, m * self.kd, self.kd], -1)
         v = v.reshape(B, T * m, H, sv)
@@ -221,7 +244,7 @@ class GDP(nn.Module):
             k = k.repeat_interleave(H // hk, 2)
             q = q.repeat_interleave(H // hk, 2)
 
-        g = F.softplus(self.a_proj(x) + self.dt_bias.float()) * -torch.exp(self.A_log.float())
+        g = F.softplus(self.a_proj(x) + as_float(self.dt_bias)) * -torch.exp(as_float(self.A_log))
         g = torch.cat([g[:, :, None], g.new_zeros(B, T, m - 1, H)], 2).reshape(B, T * m, H)
         beta = torch.sigmoid(self.b_proj(x)).reshape(B, T * m, H)
 
@@ -235,7 +258,7 @@ class GDP(nn.Module):
         out = out[:, m - 1::m].reshape(B, T, self.vd)
         out = out * F.silu(self.z_proj(x))
         out = rms_norm(out.reshape(B, T, hk, self.vd // hk), eps=self.eps).reshape(B, T, self.vd)
-        return self.out_proj(out * self.norm.weight.float())
+        return self.out_proj(out * as_float(self.norm.weight))
 
 
 class Attention(nn.Module):

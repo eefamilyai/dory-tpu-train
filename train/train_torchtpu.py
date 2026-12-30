@@ -1,5 +1,12 @@
 """Continue pretraining Dory 2.0: next-token loss on raw text, updating the model's own weights.
 
+Benchmark and tuning switches (all off by default; added 2026-12-30, see docs/RESEARCH.md 3.3c):
+  DORY_BENCH_STEPS=N   stop after N steps and never save (scripts/bench_run.sh); records carry "wall"
+  DORY_BENCH_LOOPS=L   fix the loop count (1-4) so runs compare step for step
+  DORY_BENCH_GROUP=G   train only layer group G ("rot" or unset = rotate as in training)
+  DORY_GC=N            automatic Python GC off, collect every N steps on every rank (TorchTitan's
+                       gc_freq). Measured: no change at BATCH=2 (the chips are 98% busy).
+
 A T4 cannot hold gradients and optimizer state for all 4B parameters, so the
 decoder layers are trained a group at a time, cycling through all of them.
 Embeddings and lm_head stay frozen.
@@ -9,6 +16,7 @@ Run with torchrun on TorchTPU (one process per TPU chip):
     torchrun --nproc_per_node=$WORLD_SIZE train_torchtpu.py --model /workspace/merged --out /workspace/out --hours 20
 """
 import argparse
+import gc
 import glob
 import hashlib
 import json
@@ -54,6 +62,10 @@ assert abs(sum(s for _, s in MIX) - 1) < 1e-9, sum(s for _, s in MIX)
 # offset for single-file sources) instead of re-reading the head of the stream. Rows of the
 # held-out head (the first `skip` rows) are excluded by content hash, cached on disk.
 FRESH_DATA = os.environ.get("DORY_FRESH_DATA") == "1"
+BENCH_LOOPS = int(os.environ.get("DORY_BENCH_LOOPS", "0"))
+BENCH_GROUP = os.environ.get("DORY_BENCH_GROUP")
+BENCH_GROUP = None if BENCH_GROUP in (None, "", "rot") else BENCH_GROUP
+BENCH_STEPS = int(os.environ.get("DORY_BENCH_STEPS", "0"))
 HELDOUT_CACHE = os.environ.get("DORY_HELDOUT_CACHE", "/workspace/out/heldout_keys")
 
 
@@ -595,7 +607,7 @@ def main():
     log({"eval": "before", "step": step, **before})
 
     def save():
-        if rank != 0:
+        if rank != 0 or BENCH_STEPS:
             return
         tmp = f"{args.out}/trainer_state.tmp"
         torch.save({"weights": layer_weights(model), "step": step, "tokens": tokens_done}, tmp)
@@ -609,6 +621,16 @@ def main():
     count, run_tokens = 0, 0
     model.train()
     stop = torch.zeros(1, device=device)
+    bench_first = step
+    # DORY_GC=N: automatic garbage collection off (startup objects frozen), collect every N steps
+    # instead, the same on every rank (TorchTitan's gc_freq). No measurable change on 2026-12-30.
+    GC_EVERY = int(os.environ.get("DORY_GC", "0"))
+    gc_ms = 0.0
+    if GC_EVERY:
+        gc.collect()
+        gc.freeze()
+        gc.disable()
+        note(rank, f"automatic GC off; collecting every {GC_EVERY} steps")
     while True:
         if step % 20 == 0:
             stop[0] = float(time.time() > deadline)
@@ -616,11 +638,15 @@ def main():
             if stop.item() > 0 and run_tokens > 0:
                 break
         wanted = (step // args.rotate_steps) % len(groups)
+        if BENCH_GROUP is not None:
+            wanted = int(BENCH_GROUP) % len(groups)
         if wanted != active:
             set_trainable(params, False, storage)
             del optimizer
             active, params, in_group = wanted, layer_params(model, groups[wanted]), 0
             set_trainable(params, True, storage)
+            if hasattr(dory2, "clear_float_cache"):
+                dory2.clear_float_cache()
             # layers executed before this group need no gradient: run them under no_grad
             model.grad_layers = set(groups[wanted])
             optimizer = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.95),
@@ -631,6 +657,8 @@ def main():
         # loop, as in NVIDIA's recipe, so one-loop quality is not lost.
         shared = random.Random(step)
         loops = 1 if step % 10 == 0 else shared.randint(1, 4)
+        if BENCH_LOOPS:
+            loops = BENCH_LOOPS
         # Claude 2026-12-30: recompute costs ~22% of device time; skip it when memory allows
         model.checkpointing = args.checkpoint_mode != "none" and loops > args.no_ckpt_loops
         for g in optimizer.param_groups:  # fresh optimizer per group, so warm up again
@@ -666,6 +694,10 @@ def main():
         optimizer.zero_grad(set_to_none=True)
         step += 1
         in_group += 1
+        if GC_EVERY and step % GC_EVERY == 0:
+            t_gc = time.time()
+            gc.collect(2 if step % (10 * GC_EVERY) == 0 else 1)
+            gc_ms += (time.time() - t_gc) * 1000
         tokens_done += seq_len * args.accum * args.batch * world
         run_tokens += seq_len * args.accum * args.batch * world
         if args.seq_max and seq_len < args.seq_max and step >= next_grow:
@@ -679,7 +711,10 @@ def main():
             rate = run_tokens / (time.time() - train_start)
             loss_val = round(float(running.item()) / max(count, 1), 4)
             record = {"step": step, "loss": loss_val, "loops": loops, "seq": seq_len,
-                      "tokens_total": tokens_done, "tokens_per_s": round(rate)}
+                      "tokens_total": tokens_done, "tokens_per_s": round(rate), "wall": round(time.time(), 3)}
+            if GC_EVERY:
+                record["gc_ms"] = round(gc_ms)
+                gc_ms = 0.0
             try:
                 torch.accelerator.synchronize()
                 free_mem, total_mem = torch.accelerator.get_memory_info()
@@ -692,6 +727,9 @@ def main():
                 raise RuntimeError("loss became non-finite; stopping before saving bad weights")
             running = torch.zeros((), device=device)
             count, last_log = 0, time.time()
+        if BENCH_STEPS and step - bench_first >= BENCH_STEPS:
+            note(rank, "BENCH_DONE")
+            os._exit(0)
         if time.time() - last_save > 1800:
             save()
             last_save = time.time()

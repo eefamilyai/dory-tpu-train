@@ -12,9 +12,22 @@ Continued pretraining of **Dory 2.0 4B** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4
 | torch delta rule (no kernel) | ~1.6k |
 | tokamax GDN-2 kernel, fp32 | ~6.0k, but **inexact on fast-forgetting heads** |
 | exact grouped kernel (`gated_delta_net`), fp32 | ~6.5k |
-| grouped kernel, bf16 inputs + `two_pass_bf16`, chunk 128 | **~8.5k** |
+| grouped kernel, bf16 inputs + `two_pass_bf16`, chunk 128 | ~8.8k |
+| + `BATCH=2 ACCUM=1` (same tokens per step) | **~10.1k** |
 
-These are medians normalised to the average loop mix, after the compile warmup (`tools/speed_norm.py`).
+- These are medians normalised to the average loop mix, after the compile warmup (`tools/speed_norm.py`).
+- At 2 loops on free chips the final setting runs ~12.5k tok/s between layer-group switches, with the chips **98% busy** (`scripts/bench_series.sh`).
+- The next gains are inside the kernel: value-head padding and layout copies (docs/RESEARCH.md 3.3c).
+
+## What the 2026-12-30 run produced: read before training again
+| test (CPU, exact delta rule) | released model | after 50M tokens (Kaggle) | after 529M tokens (TPU) |
+|---|---|---|---|
+| ARC-Challenge, answer with a letter | 0.87 | 0.82 (60 questions) | 0.21 (at 436M) |
+| MMLU, answer with a letter | 0.74 | – | 0.23 (at 436M) |
+| ARC / MMLU, cloze, 200 questions each | 0.475 / 0.39 | – | 0.415 / 0.345 (at 436M) |
+
+- Held-out text loss improved on every domain, but **the chat answer format collapsed and knowledge did not improve**. The cause is plain-text training on a chat-tuned model.
+- Fix the data format and run `tools/mcq_check.py` on every save before the next long run (docs/LESSONS.md 16-17).
 
 ## Layout
 ```
@@ -23,9 +36,14 @@ train/    train_torchtpu.py   trainer: streaming data mix, layer-group rotation,
           gdn_grouped.py      tokamax gated_delta_net as a TorchTPU op (env: DORY_GDN_*)
           torchtpu_run.sh     torchrun launcher for the 4 chips
 scripts/  create_tpu_vm.sh, bootstrap_vm.sh, launch.sh, stop_at_save.sh, merge_state.py,
-          pause_cfg.sh (benchmark, switch and fall back safely)
-tools/    speed_norm.py, loss_cmp.py, profile analysis (xp_*.py), kernel checks and benchmarks,
-          forget_check.py
+          export.sh (bucket write test, stop at save, merge, upload, checksum check),
+          pause_cfg.sh (benchmark, switch and fall back safely),
+          bench_run.sh / bench_series.sh (A/B runs on free chips, nothing saved)
+tools/    speed_norm.py, loss_cmp.py, bench_cmp.py, switch_cost.py,
+          profile analysis (xp_hlo, xp_fmt, xp_timeline, xp_self, xp_gapcause),
+          kernel checks and benchmarks, fc_smoke.py,
+          model checks: mcq_check.py (chat-format multiple choice), cloze_check.py (knowledge),
+          fmt_check.py (replies + both scores), forget_check.py (held-out loss per domain)
 requirements-tpu.lock   exact package set of the working VM (Python 3.12, torch 2.15.0+cpu, torch_tpu 0.3.0)
 ```
 

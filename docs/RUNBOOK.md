@@ -19,10 +19,17 @@ This takes you from nothing to Dory 2.0 4B training on a Cloud TPU v6e-4, then t
    - The TPU Research Cloud programme (https://sites.research.google/trc/) can also give free quota.
 
 ## 2. A bucket for checkpoints
-The VM's disk goes away with the VM, so keep a copy of every save in Cloud Storage:
+The VM's disk goes away with the VM, so keep a copy of every save in Cloud Storage. Make the bucket private, and give the VM's service account permission to write to it:
 ```bash
-gcloud storage buckets create gs://my-dory-ckpt --location=europe-west4
+gcloud storage buckets create gs://my-dory-ckpt --location=europe-west4 --public-access-prevention
+PROJECT_NUMBER=$(gcloud projects describe my-project --format='value(projectNumber)')
+gcloud storage buckets add-iam-policy-binding gs://my-dory-ckpt \
+  --member=serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com --role=roles/storage.objectAdmin
+gcloud storage buckets get-iam-policy gs://my-dory-ckpt   # no allUsers / allAuthenticatedUsers here
 ```
+- Without the binding, the VM can read the bucket but not write it, even with the `devstorage.read_write` scope. On 2026-12-30 this only showed up at export time.
+- `objectAdmin` also allows overwriting `trainer_state.pt`. `objectCreator` is enough if every upload gets a new name, which `scripts/export.sh` does.
+- **Test it from the VM before training:** `echo ok > /tmp/t && gcloud storage cp /tmp/t gs://my-dory-ckpt/write_test.txt`.
 
 ## 3. Create the TPU VM
 ```bash
@@ -65,7 +72,7 @@ BUCKET=gs://my-dory-ckpt bash scripts/bootstrap_vm.sh
 bash scripts/launch.sh
 tail -f /workspace/torch_train.log
 ```
-- **First steps:** the first ~15 minutes are slow while kernels compile, roughly 300-900 tok/s. After that it runs at ~8.5k tok/s at the average loop mix (5-9k depending on loop count).
+- **First steps:** the first ~15 minutes are slow while kernels compile, roughly 300-900 tok/s. After that it runs at ~10k tok/s at the average loop mix: about 12.5k at 2 loops between layer-group switches, lower at 3-4 loops.
 - **Log line every 25 steps:** step, loss, loops (1-4), tokens_total, tokens_per_s (a running average since launch) and hbm_gb (~11-14 of 32 GB).
 - **Records:** `/workspace/out/train_log.jsonl`.
 - **Fair speed comparison between runs:** `python tools/speed_norm.py`. It divides by the layer passes of each step's loop count.
@@ -82,10 +89,19 @@ tail -f /workspace/torch_train.log
 | `DORY_FRESH_DATA=1` | fresh rows on every relaunch (see LESSONS.md, replay) |
 | `DORY_GDN_GROUPED=1` | exact delta-rule kernel (tokamax `gated_delta_net`) |
 | `DORY_GDN_CHUNK=128 DORY_GDN_CFG=two_pass_bf16=1 DORY_GDN_DTYPE=bf16` | bf16 inputs with a refined inverse, 1.7x faster kernel, worst head 0.5% error. Fallback: `DORY_GDN_CHUNK=64 DORY_GDN_CFG= DORY_GDN_DTYPE=` (fp32, exact) |
-| `ACCUM=2 BATCH=1 SEQ=1024` | 8192 tokens per optimizer step over 4 chips. Batch 2 gave no speedup. |
+| `ACCUM=1 BATCH=2 SEQ=1024` | 8192 tokens per optimizer step over 4 chips. 1.15x faster than `ACCUM=2 BATCH=1` with the bf16 kernel (half the host dispatches per token). Batch 4 is 10% slower per token. |
 | layer groups of 170M parameters, rotating every 40 steps | only one group trains at a time, so it fits in memory |
 
 **Never set:** `DORY_GDN_PREC=x3` (NaN), or `--no-ckpt-loops` / `--no-ckpt-output` (OOM after a group switch).
+
+**Optional, measured neutral:** `DORY_GC=50` (manual garbage collection) and `DORY_FROZEN_CACHE=1` (cached fp32 copies of frozen small weights). Both made no difference at batch 2, but may help if a change makes the host the bottleneck again.
+
+**Before a long run, fix the data format (not done yet).** The trainer renders all data as plain text, and on 2026-12-30 that destroyed the chat answer format (LESSONS.md 16-17). Render dialogue sources with the tokenizer's chat template, and run the quiz on every save:
+```bash
+TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu taskset -c 150-179 nice -n 19 \
+  ~/venv312/bin/python tools/mcq_check.py trained 100 /workspace/out/trainer_state.pt   # also run once with: base 100
+```
+The released model scores ~0.87 (ARC-Challenge) and ~0.74 (MMLU). Stop and investigate if the trained weights fall well below.
 
 ## 6. Watch for trouble
 - **`loss became non-finite; stopping before saving bad weights`**: the trainer stopped itself, and the last save is still good. Relaunch with the fp32 fallback kernel setting.
@@ -94,20 +110,20 @@ tail -f /workspace/torch_train.log
 
 ## 7. Change something safely
 - Make changes only at a save: `scripts/stop_at_save.sh`, change, then `scripts/launch.sh`.
-- For kernel or precision changes, use the pattern in `scripts/pause_cfg.sh`. It covers:
+- **Benchmark on free chips instead** when you can: `scripts/bench_run.sh` runs N steps from the current save without writing anything, with the loop count and layer group fixed. Compare runs with `tools/bench_cmp.py`. `scripts/bench_series.sh` is the 2026-12-30 series.
+- For kernel or precision changes in a running job, use the pattern in `scripts/pause_cfg.sh`. It covers:
   - a benchmark on one chip against float64 references from real layers;
   - automatic fallbacks if the new run dies or logs a NaN;
   - a watchdog;
   - a fair speed check that switches back if the change is slower.
 
 ## 8. Export the model
-After the final save:
 ```bash
-bash scripts/stop_at_save.sh
-~/venv312/bin/python scripts/merge_state.py --base /workspace/base --state /workspace/out/trainer_state.pt --out /workspace/final
-gcloud storage cp -r /workspace/final gs://my-dory-ckpt/final
-gcloud storage cp /workspace/out/trainer_state.pt /workspace/out/train_log.jsonl gs://my-dory-ckpt/
+BUCKET=gs://my-dory-ckpt bash scripts/export.sh
 ```
+- It tests the bucket write first, and if that fails it leaves training running.
+- It then waits for the next save, stops training, and builds `/workspace/final` with `scripts/merge_state.py`.
+- It uploads to new names (`final-step<N>/`, `trainer_state_step<N>.pt`, `logs-step<N>/`) and compares CRC32C checksums. It ends with `EXPORT_DONE`, or `EXPORT_FAILED` if the files are still only on the VM.
 - `/workspace/final` is a normal Hugging Face folder: safetensors, config and tokenizer.
 - The base model's licence applies to the weights (see its model card).
 
@@ -115,4 +131,4 @@ gcloud storage cp /workspace/out/trainer_state.pt /workspace/out/train_log.jsonl
 ```bash
 gcloud compute tpus tpu-vm delete dory-v6e --zone <zone>
 ```
-Check the bucket has everything first. The bucket itself costs a few cents per GB per month.
+Delete only after `export.sh` printed `EXPORT_DONE`. The VM's disk goes with it. The bucket itself costs a few cents per GB per month.

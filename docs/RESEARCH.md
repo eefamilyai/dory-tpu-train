@@ -190,7 +190,7 @@ Most of it is glue around the GDN-2 kernel, which tokamax's wrapper does outside
   - **Lesson:** a one-layer, one-sequence benchmark is not enough to clear a precision change. Errors that are 2e-4 on layer 25 can blow up on another layer or sequence.
   - **Prime suspect:** the WY inverse `(I+T)^-1` by repeated squaring. Its entries can grow very large, so its bf16x3 errors get amplified (inv_x3, which keeps it at HIGHEST, has 15x lower error).
   - `layer_scan.py` tests every GDP layer's real inputs (current weights, Chinese and math text) under highest, x3 and inv_x3 on the CPU before any further try.
-- **Switch:** `gdn_prec.py` + `DORY_GDN_PREC=<policy>`, read by `dory2_torchtpu.py` (patch in `comms/gdn_prec_model.patch`). Unset = unchanged. A CPU test confirmed it changes the kernel and that `highest` stays bit-identical.
+- **Switch:** `gdn_prec.py` + `DORY_GDN_PREC=<policy>`, read by `dory2_torchtpu.py` (an experimental patch, not in this repo; the policy that ran made the loss NaN, LESSONS.md 3). Unset = unchanged. A CPU test confirmed it changes the kernel and that `highest` stays bit-identical.
 - **`pause_prec.sh`:**
   1. At a save, times all policies on chip 0.
   2. Relaunches with the fastest one that is at least 10% faster with error < 1e-4 (`x3`: < 5e-4).
@@ -278,6 +278,47 @@ Safeguards: staged fallbacks, a 90-min watchdog, and a revert at the next save i
 - Since the GDN-2 run (16.14 → 11.45), the two switches together give **1.41x**.
 - **Loss** (mean of logged records): GDN-2 fp32 1.603 (steps 58.1k-61.5k), grouped fp32 1.553 (62.6k-66.0k), grouped bf16 1.498 (66.0k-67.1k). It is still falling, with no sign of harm.
 
+### 3.3c Profile on the bf16 kernel: now host-bound (2026-12-30 09:28, live, 6 s window)
+- **The chips are busy only 56% of the time** (3.38 of 6.0 s). With the fp32 kernels it was 98%.
+- **All the idle gaps sit at one point:** after the `repeat_interleave` module and before the next `add`. That is where PyTorch hands the GDP layer to the JAX kernel through `torch.tpu.pallas.jax_op`.
+  - Typical gaps are ~11 ms and ~50 ms.
+  - One gap of 1.86 s was a layer-group switch.
+- **What happened:** the host cost of each handoff was always there, but hidden while the device was slower than the host. The 1.7x faster kernel exposed it.
+
+| category (device time) | share | note |
+|---|---|---|
+| kernels | 42% | bwd `_fused_dhu_wy_intra_cumsum` 2.1 ms/call is now the biggest; fwd intra 0.78 ms; state/output 0.76 ms |
+| data formatting | 18% | bf16 value-head layout copies `[1,3072,96,32]`, the transposes into the kernel, and the 138M-element gradient flatten for the all-reduce |
+| matmuls | 14% | |
+| pad | 11% | **still `f32[96,1,3072,128]`**: two-pass keeps u/w/kg in fp32, and the state kernel pads K and V to 128. q/k pads are now only `bf16[8,...]` |
+
+- **Group-switch cost** (`switch_cost.py`): a least-squares fit over 212 segments of 25 steps gives 9.9 ms per layer pass and **1.45 s per group switch**. That is ~4% of the time. Rotating every 80 steps instead of 40 would halve it, but it changes the training schedule.
+- **Next lever: fewer host handoffs per token.** First test: `BATCH=2 ACCUM=1`, which has the same tokens and math per step and half the handoffs.
+- **What the host does while the chips are idle** (`xp_gapcause.py`): the host Python threads are sampled every 0.2 ms inside each chip-idle gap of the 09:28 profile, using the profiler's Python tracer.
+  - **The one 1.86 s gap:** 72% of the main thread's samples sit in `torch._jit_internal.is_scripting` called from `torch.no_grad().__init__`, and no other Python thread is running. A trivial function taking that long is the signature of Python's own garbage collector. In 3.12 the collector runs at the next function entry after an allocation, so its time lands on whatever small call comes next. The gap happens at a group switch (optimizer deleted, new one built).
+  - **The 58 short gaps (714 ms in 6 s, 12%):** the main thread waits in `run_backward` while the autograd thread is busy. It is replaying checkpointed forwards (`mul`, `_to_copy`, pack and unpack hooks) and dispatching backward ops. That is plain op-dispatch cost.
+  - **Prior art:** TorchTitan turns automatic GC off, collects once, then collects every `gc_freq` (50) steps on every rank. This prevents random host stalls and stragglers, and with 4 ranks a stall on any one of them stalls all four at the all-reduce.
+- **Bench on free chips** (12:24, after the stop; `scripts/bench_series.sh`, resumed from step 82,985, loops fixed at 2, groups rotating, 300 steps, second half measured):
+  - Run A (BATCH=2 ACCUM=1, no fixes) gives a **median 12,488 tok/s per 10-step segment** but 9,487 tok/s overall. The slow segments are the group switches.
+  - In the bench each group is new to the process, so its graphs compile at the switch. The live run, once warm, pays ~1.45 s per switch instead.
+  - The profile inside a steady stretch shows the **chips 98% busy** (gaps total 92 ms per 6 s). At batch 2 the steady state is device-bound again, and the host only costs at group switches.
+- **Bench results** (median tok/s per 10-step segment in the second half / overall tok/s including group switches):
+
+| run | setting | median | overall | HBM |
+|---|---|---|---|---|
+| A | BATCH=2 ACCUM=1 | 12,488 | 9,487 | 12.2 GB |
+| GF | A + `DORY_GC=50` + `DORY_FROZEN_CACHE=1` | 12,485 | 9,482 | 12.2 GB |
+| B4 | BATCH=4 ACCUM=1 (16k tokens per step) | 11,272 | 9,921 | 12.5 GB |
+
+  - **The GC and frozen-cache fixes change nothing.** The steady state is device-bound, and the bench cannot show warm group-switch stalls, where GC might matter.
+  - **Batch 4 is 10% slower per token in steady state.** It looks better overall only because the cold-compile switch cost is spread over twice the tokens.
+  - **Batch 2 is the setting to keep.**
+  - **Further speed has to come from the device side:** the value-head padding to 128 in the state kernel (11% pad ops, plus wasted lanes in the kernel), the layout copies (18%), and the bwd kernel `_fused_dhu_wy_intra_cumsum` (now the largest kernel).
+- **Fixes being benchmarked** (`scripts/bench_run.sh` with the trainer's `DORY_BENCH_*` switches, chips free after the stop):
+  - `DORY_GC=50`: freeze startup objects, turn automatic GC off, collect generation 1 every 50 steps and everything not frozen every 500.
+  - `DORY_FROZEN_CACHE=1`: keep the fp32 copy of the frozen conv, gate and norm weights instead of converting them on every call. 146 tensors; the output is bit-identical on CPU (`fc_smoke.py`).
+- **Result (live, 09:50):** BATCH=2 ACCUM=1 gave **9.53 s per 1000 layer passes vs 10.98** (1.15x, ≈10.1k tok/s), with steady loss and no NaN, so it was kept. Host profile (python tracer): the main thread is busy all the time. Autograd-thread self time is spread over many small aten ops (mul 384 ms, _to_copy 202 ms per 6 s), and checkpoint pack/unpack hooks add ~180 ms.
+
 ### 3.4 Ideas queue (not yet tested), most promising first
 1. ~~Heads per step (3.1)~~: measured, +2.6% only, dropped.
 1a. **Matmul precision** (3.2c), next pause.
@@ -364,6 +405,48 @@ Original model vs the step-55000 weights (the last save before mix v2):
 
 ---
 
+### 4.6 Quality vs the released model (`forget_check.py` with `FC_BASE=/workspace/base`, step-69,523 save, 2026-12-30 09:25-10:05)
+Same method as 4.5: exact torch delta rule on CPU, loops=2, 4×1024-token held-out blocks per domain. "Original" here is the **released** `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`, not the 50.3M-token start point.
+
+| domain | released | step 69.5k | change |
+|---|---|---|---|
+| web (fineweb, not -edu) | 2.8215 | 2.5979 | -0.224 |
+| wikipedia en (last shard) | 2.2515 | 2.0083 | -0.243 |
+| chat (ultrachat test) | 2.0172 | 1.6927 | -0.325 |
+| code (codeparrot valid) | 1.2913 | 1.2099 | -0.081 |
+| math (gsm8k test) | 1.2000 | 1.1375 | -0.063 |
+| fiction (gutenberg en) | 2.9347 | 2.7450 | -0.190 |
+| chinese wikipedia | 2.8038 | 2.6095 | -0.194 |
+| chinese web (fineweb-2) | 2.6126 | 2.4378 | -0.175 |
+
+- **Lower next-token loss on every held-out domain.** Most of the English gain came from the first 50M tokens (compare 4.5).
+- **This is raw-text loss on distributions close to the training mix** (for example, ultrachat test vs ultrachat train). It is not a task benchmark: instruction following and reasoning accuracy need a generation eval (GSM8K/MMLU-style).
+
+### 4.7 Task benchmark: the chat answer format is broken (2026-12-30 10:10-10:40, CPU, exact delta rule, loops=2)
+`mcq_check.py` and `fmt_check.py` score multiple choice the way `train_torchtpu.evaluate()` does. Each question goes in the chat template, followed by "Answer with only the letter.", and the answer is the highest-scoring letter token.
+
+| model | ARC-Challenge (150), letter | MMLU (150), letter | ARC (60), letter | ARC (60), cloze | ARC (60), cloze per byte |
+|---|---|---|---|---|---|
+| released | **0.867** | **0.740** | 0.867 | 0.433 | 0.517 |
+| start of the TPU run (50.3M tokens, Kaggle) | – | – | 0.817 | 0.333 | 0.450 |
+| step 71,622 (435.8M tokens) | **0.213** | **0.227** | 0.133 | 0.383 | 0.367 |
+
+Greedy replies to MMLU prompts:
+- Released and start-50M answer `C<|im_end|>`, `B<|im_end|>`, `A<|im_end|>`, all correct.
+- Step 71.6k writes sentences instead: "The first person to discover the Earth's rotation…", "I don't have access to the specific text of the passage".
+
+**Reading:**
+- **Instruction following in the chat format collapsed during the TPU run:** letter accuracy is at or below chance.
+- **Knowledge is mostly intact.** Plain-text cloze scoring is within noise for the sum score (n=60, standard error ≈ 0.06), and lower per byte.
+- **Likely cause:** the trainer renders every source as plain text ("All raw text, no chat template"), including chats as `user: … assistant: …`. For ~385M tokens nothing used the `<|im_start|>` format, so the format the released model was tuned on decayed. Raw-text loss improving on every domain (4.6) hid this.
+- **Why it wasn't caught:** every relaunch passed `--skip-before-eval`, so the trainer's own ARC/MMLU check never ran.
+
+**Knowledge check on 200 questions** (`cloze_check.py`, plain prompt, seed-1 shuffles, trained = step 71,622): released ARC-Challenge 0.475 (per byte 0.540), MMLU 0.390 (0.440); trained ARC 0.415 (0.495), MMLU 0.345 (0.420). **Knowledge is not higher after 385M tokens; if anything it is slightly lower.** The raw-text loss gain in 4.6 looks like the model drifting from a chat model back toward a plain text predictor, not new knowledge.
+
+**Fix for any future run:**
+- Render dialogue sources (chat, zh_chat, eq) with the tokenizer's chat template.
+- Keep a small multiple-choice eval running, e.g. 50 items every save on CPU.
+
 ## 5. Tools and how to rerun
 - **Live profile** (no pause): `python -m jax.collect_profile 9012 6000 --log_dir /tmp/dory/live --no_perfetto_link`. Then run `xp_hlo.py`, `xp_fmt.py` and `xp_timeline.py` on the newest `*.xplane.pb`. Rank 0 serves the profiler on port 9012 (`DORY_PROFILER_PORT`).
 - **Same-step A/B of two runs:** `python /tmp/dory/grp_ab.py`.
@@ -372,6 +455,6 @@ Original model vs the step-55000 weights (the last save before mix v2):
 - **Gotcha:** importing `torch` autoloads torch_tpu. In CPU-only helpers, set `TORCH_DEVICE_BACKEND_AUTOLOAD=0` and/or stub `tokamax.experimental.torch_tpu.ops.gdn2`.
 
 **Script locations:**
-- In this repo: `tools/` (the analysis and benchmark scripts kept), `train/` (the training code), `scripts/` (VM setup and safe pause/relaunch).
+- In this repo: `tools/` (the analysis, benchmark and evaluation scripts kept), `train/` (the training code), `scripts/` (VM setup, safe pause/relaunch, benchmark runs, export).
 - Scripts named above but not in `tools/` were one-off probes. Their results are recorded here.
 - The scripts assume they run from `/tmp/dory/` on the VM, with captured activations in `/tmp/dory/layer_act/`.

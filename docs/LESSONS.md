@@ -62,7 +62,45 @@ Each of these cost real money or time once. Read this list before the next run.
 
 15. **Live profiling without stopping training:** rank 0 serves the profiler on port 9012 (`DORY_PROFILER_PORT`). Capture with `python -m jax.collect_profile 9012 6000 --log_dir /tmp/dory/live`, then read it with `tools/xp_hlo.py`, `tools/xp_fmt.py` and `tools/xp_timeline.py`.
 
+16. **Measure what you want from the model, not only the loss. This is the most expensive lesson of the run.**
+    - Held-out text loss improved on every domain, while the chat answer format collapsed: letter accuracy fell from 87% to 21% on ARC-Challenge and from 74% to 23% on MMLU, which is chance.
+    - Every relaunch used `--skip-before-eval`, so the trainer's own ARC/MMLU check never ran, and ~385M tokens went by before anyone looked.
+    - Run `tools/mcq_check.py` (CPU, ~10 min, on spare cores) on every save, and stop if letter accuracy drops.
+
+17. **Plain-text continued pretraining erodes a chat-tuned model's chat format.**
+    - The trainer renders every source as raw text, dialogues as `user: … assistant: …`, never in the `<|im_start|>` template the released model was tuned on.
+    - Asked to answer with one letter, the 50M-token checkpoint still replied `C`, `B`, `A`. After 436M tokens the model replied with sentences ("I don't have access to the specific question…").
+    - Knowledge did not go up either: cloze ARC 47.5% → 41.5%, MMLU 39% → 34.5% (200 questions each, `tools/cloze_check.py`). The text-loss gain was mostly the model drifting back toward a plain text predictor.
+    - **Next run:** render dialogue and reasoning sources with the tokenizer's chat template, add the model family's own post-training data, and score assistant tokens only.
+
+18. **A faster kernel moves the bottleneck.**
+    - After the bf16 kernel the chips were busy only 56% of a 6 s window, against 98% before.
+    - The host's Python tracer showed why (`tools/xp_gapcause.py`): the main thread waited on the autograd thread, which was replaying checkpointed forwards op by op, and there was one 1.9 s stall at a layer-group switch.
+    - `BATCH=2 ACCUM=1` gives the same 8192 tokens per step with half the host dispatches per token: **1.15x faster** (9.53 vs 10.98 s per 1000 layer passes). Before the bf16 kernel, batch 2 gave nothing.
+
+19. **At batch 2 the chips are 98% busy between group switches, so host tweaks no longer pay.**
+    - Benchmarks on free chips (`scripts/bench_series.sh`) found no change from `DORY_GC=50` (TorchTitan-style manual GC) or from `DORY_FROZEN_CACHE=1`.
+    - Batch 4 was 10% slower per token in steady state.
+    - What is left is on the device: the state kernel pads each 32-wide value head to 128 lanes (11% of device time in pad ops alone), layout copies take 18%, and the fused backward kernel is now the largest. See RESEARCH.md 3.3c.
+
+20. **In benchmarks, group switches are cold.**
+    - Each layer group compiles at first use, so a bench run pays ~8 s per switch, against ~1.45 s in a warm run (`tools/switch_cost.py` fits this from the log).
+    - Compare steady-state medians (`tools/bench_cmp.py`), not overall averages, unless the run is long enough to visit every group twice.
+
+21. **Test that the VM can write to the bucket before you rely on it.**
+    - The VM's default service account had the read-write *scope*, but no IAM role that allows `storage.objects.create`. The export only failed at the very end, after training had stopped.
+    - `scripts/export.sh` now does a write test first and leaves training running if it fails.
+    - Grant `roles/storage.objectCreator` (or `objectAdmin`) on the bucket to `<PROJECT_NUMBER>-compute@developer.gserviceaccount.com` when you create the bucket.
+
+22. **Check whether your bucket is public.**
+    - The checkpoint bucket had `allUsers: roles/storage.objectViewer`, so anyone could download everything in it.
+    - Run `gcloud storage buckets get-iam-policy gs://<bucket>`, and create new buckets with `--public-access-prevention`.
+
+23. **Cloud Shell is not a transfer path.** Streaming a file VM → Cloud Shell → bucket ran at ~100 KB/s. Move data VM → bucket directly.
+
 ## Cost notes
 - v6e-4 on demand: about US$10.80 per hour (europe-west4, December 2026), billed while the VM exists.
 - About US$40 went on trial and error that reading the docs first would have avoided (lesson 1).
 - A pause at a save costs ~5 minutes of training plus ~15 minutes at lower speed while kernels recompile. Batch changes into one pause where you can.
+- At the final setting (~10.1k tok/s at the training loop mix), one hour on demand is ~36M tokens, about US$0.30 per million tokens.
+- **Spot TPUs** are listed far cheaper than on-demand: one third-party snapshot shows 60-80% less for v6e (check the live price at https://cloud.google.com/tpu/pricing). They can be preempted, so they need saves every ~10 minutes and an automatic relaunch. That is not built yet.
