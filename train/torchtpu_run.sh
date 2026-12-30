@@ -6,7 +6,7 @@
 set -e
 V=${VTORCH:-$HOME/venv312/bin}
 cd /workspace/code
-if pgrep -f torchrun >/dev/null; then
+if pgrep -f '^[^ ]*python[0-9.]* [^ ]*bin/torchrun --standalone' >/dev/null; then
   echo "torchrun already running"
   exit 1
 fi

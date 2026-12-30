@@ -6,6 +6,7 @@
 # failed at the end (see LESSONS.md). Uploads to new names only, never overwrites, and compares
 # CRC32C checksums of every large file.
 set -u
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_proc.sh"
 : "${BUCKET:?set BUCKET=gs://...}"
 mkdir -p /tmp/dory
 LOG=/tmp/dory/export.log
@@ -24,7 +25,7 @@ if ! gcloud storage cp /tmp/dory/write_test.txt $BUCKET/write_test/$(hostname)-$
   exit 1
 fi
 say "bucket write test ok"
-if pgrep -f train_torchtpu.py > /dev/null; then
+if trainer_running; then
   bash $S0/stop_at_save.sh
 fi
 STEP=$($PY -c "import torch; s=torch.load('$ST', map_location='cpu', weights_only=True); print(s['step'], s['tokens'])")

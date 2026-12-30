@@ -12,16 +12,19 @@
 #   ACCUM=1 BATCH=2       same 8192 tokens per step as ACCUM=2 BATCH=1, 1.15x faster (half the host
 #                         dispatches per token; measured live 2026-12-30)
 # Fallback if the bf16 setting misbehaves: replace the last three with DORY_GDN_CHUNK=64 (fp32).
-# Optional, only after tools/nopad_check.py passed on this VM (see RUNBOOK, unpadded GDN kernels):
-#   NOPAD=1               use the patched tokamax (scripts/install_tokamax_patch.sh) with unpadded
-#                         K/V blocks; NOPAD_K / NOPAD_V / NOPAD_NATIVE pick the config that passed
-#                         (defaults 0 0 0 = no K or V padding, upstream output layout)
+# Unpadded GDN kernels (RUNBOOK "Unpadded GDN kernels"), on by default since the 2026-12-30 TPU
+# test: bit-identical loss, median 10.0k -> 12.8k tok/s. The patched tokamax copy is installed on
+# the first launch. NOPAD=0 uses the stock tokamax; NOPAD_K / NOPAD_V / NOPAD_NATIVE pick another
+# config (defaults 0 0 1 = no K or V padding, output written in its final layout).
 set -eu
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+[ -n "${HF_TOKEN:-}" ] || [ -s "$HOME/.cache/huggingface/token" ] || \
+  echo "warning: no Hugging Face token: Hub streaming may be rate-limited and gated sources won't open"
 cd /workspace/code
-if [ "${NOPAD:-0}" = 1 ]; then
-  [ -d /workspace/code/tokamax_dory/tokamax ] || { echo "run scripts/install_tokamax_patch.sh first"; exit 1; }
+if [ "${NOPAD:-1}" = 1 ]; then
+  [ -d /workspace/code/tokamax_dory/tokamax ] || bash "$HERE/install_tokamax_patch.sh"
   export PYTHONPATH=/workspace/code/tokamax_dory${PYTHONPATH:+:$PYTHONPATH}
-  export TOKAMAX_KDA_ALIGN_K=${NOPAD_K:-0} TOKAMAX_KDA_ALIGN_V=${NOPAD_V:-0} TOKAMAX_KDA_NATIVE_OUT=${NOPAD_NATIVE:-0}
+  export TOKAMAX_KDA_ALIGN_K=${NOPAD_K:-0} TOKAMAX_KDA_ALIGN_V=${NOPAD_V:-0} TOKAMAX_KDA_NATIVE_OUT=${NOPAD_NATIVE:-1}
   echo "patched tokamax: align K=$TOKAMAX_KDA_ALIGN_K V=$TOKAMAX_KDA_ALIGN_V native_out=$TOKAMAX_KDA_NATIVE_OUT"
 fi
 env DORY_MIX=${DORY_MIX:-v3} DORY_FRESH_DATA=1 DORY_GDN_GROUPED=1 \

@@ -103,6 +103,12 @@ Each of these cost real money or time once. Read this list before the next run.
     - The final model was still only on the VM's disk, because of lesson 21.
     - Watch the remaining credit in the Billing console during the run, export (`scripts/export.sh`) as soon as training stops, and do benchmark-only work afterwards, not before.
 
+25. **Match processes by how their command line starts.**
+    - `pgrep -f train_torchtpu.py` also matched the ssh command that ran the check, because that command mentioned the file name. So `nopad_test.sh` refused to run ("training is running"), and the same `pkill -f` could have killed the caller's own shell.
+    - The scripts now share `scripts/_proc.sh`, which matches only the torchrun launcher and its python workers.
+
+26. **Give every job that streams from the Hub a token, benchmarks included.** A benchmark without one got rate-limited and stalled for minutes, so its timings were useless. `bench_run.sh` now refuses to run without a token, and `launch.sh` warns.
+
 ## Cost notes
 - v6e-4 on demand: about US$10.80 per hour (europe-west4, December 2026), billed while the VM exists.
 - About US$40 went on trial and error that reading the docs first would have avoided (lesson 1).

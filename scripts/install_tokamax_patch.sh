@@ -5,13 +5,14 @@
 # and with the TOKAMAX_KDA_* variables unset it keeps upstream padding.
 #   bash scripts/install_tokamax_patch.sh
 set -euo pipefail
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_proc.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 PY=${PY:-$HOME/venv312/bin/python}
 DEST=${WORKSPACE:-/workspace}/code/tokamax_dory
 PATCH=$REPO/train/tokamax-0.0.19-dory-align.patch
 
 [ -s "$PATCH" ] || { echo "missing $PATCH"; exit 1; }
-if pgrep -f train_torchtpu.py > /dev/null; then echo "training is running; not touching $DEST"; exit 1; fi
+if trainer_running; then echo "training is running; not touching $DEST"; exit 1; fi
 
 # Look at the installed package, not at an overlay that is already on PYTHONPATH.
 VER=$(env -u PYTHONPATH "$PY" -c 'import importlib.metadata as m; print(m.version("tokamax"))')

@@ -447,7 +447,11 @@ Greedy replies to MMLU prompts:
 - Render dialogue sources (chat, zh_chat, eq) with the tokenizer's chat template.
 - Keep a small multiple-choice eval running, e.g. 50 items every save on CPU.
 
-### 3.4 Unpadded GDN kernels (prepared offline 2026-12-30, untested on TPU)
+### 3.4 Unpadded GDN kernels (prepared offline 2026-12-30, tested on TPU the same night)
+- **Result** (new VM, resumed from step 24,559, `scripts/nopad_test.sh`):
+  - One-chip check: every config (K only, V only, both, both + native out) was bit-exact, difference 0.0. The best, `0_0_native`, was 23.1% faster on forward + backward at batch 2.
+  - 4-chip A/B (`bench_run.sh`, 300 steps, 2 loops, groups rotating, batch 2): median **10,049 → 12,782 tok/s (+27.2%)**; overall incl. compiles 7,630 → 8,712 (+14.2%); HBM 12.0 GB in both. The loss was identical at all 31 logged steps.
+  - The 8-15% guess below was too low. `launch.sh` now uses `NOPAD=1` (K=0, V=0, native=1) by default.
 - **What:** tokamax 0.0.19 pads K (64) and V (32) to 128 lanes in HBM before every KDA/GDN Pallas call and slices the results back. Seen in the bf16 profile as 11% of device time in pad ops, plus slice copies and a padded per-chunk state residual.
 - **Backward:** Dory's backward (`_fused_dhu_wy_intra_cumsum`) never pads; it takes K/V from the forward's already-sliced residuals, so the 11% pad ops are all in the forward state/output kernel. The patch also covers the two context-parallel backward summaries for consistency (Dory doesn't use them).
 - **Patch:** a copy of tokamax with a switch (`_dory_align.py`): `TOKAMAX_KDA_ALIGN_K/V` = 128 (default, upstream bit for bit) or 0 (the block spans the real head dim, which Pallas allows when a block equals the full array dim).

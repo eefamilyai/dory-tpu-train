@@ -6,6 +6,7 @@
 # passing config is >= 3% faster on fwd+bwd, two 4-chip runs of 300 steps, about 10-20 min each
 # including compile (bench_run.sh cuts each off at 40 min).
 set -euo pipefail
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_proc.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 PY=${PY:-$HOME/venv312/bin/python}
 W=${WORKSPACE:-/workspace}
@@ -13,7 +14,7 @@ OVERLAY=$W/code/tokamax_dory
 B=${BENCH_DIR:-/tmp/dory/bench}
 MIN_GAIN=${MIN_GAIN:-0.03}
 
-if pgrep -f train_torchtpu.py > /dev/null; then echo "training is running; not testing"; exit 1; fi
+if trainer_running; then echo "training is running; not testing"; exit 1; fi
 mkdir -p /tmp/dory "$B"
 
 echo "== 1/3 install the patched tokamax (~1 min)"

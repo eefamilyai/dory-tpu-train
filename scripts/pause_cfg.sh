@@ -10,6 +10,7 @@
 # (tools/layer_scan.py phase 1, then tools/grouped_check.py cpu). This is the script that found the
 # bf16 setting scripts/launch.sh now uses; SAFE below is the fp32 setting it started from.
 set -u
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_proc.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p /tmp/dory
 LOG=/tmp/dory/pause_cfg.log
@@ -28,19 +29,19 @@ launch() {  # $1 = kernel env, $2 = batch (1 or 2)
   say "launched with: $BASE_ENV $1 ACCUM=$a BATCH=$b"
 }
 stop_training() {
-  TR=$(pgrep -f "bin/torchrun --standalone" | head -1)
+  TR=$(torchrun_pid)
   say "stopping torchrun pid ${TR:-none}"
   [ -n "$TR" ] && kill -TERM $TR
-  for i in $(seq 1 30); do pgrep -f train_torchtpu.py > /dev/null || break; sleep 2; done
-  if pgrep -f train_torchtpu.py > /dev/null; then
-    say "workers still alive, SIGKILL"; pkill -KILL -f train_torchtpu.py; sleep 5
+  for i in $(seq 1 30); do trainer_running || break; sleep 2; done
+  if trainer_running; then
+    say "workers still alive, SIGKILL"; kill_workers; sleep 5
   fi
   say "training stopped"
 }
 healthy() {  # 0 once 2 step lines are logged; 1 if it dies, logs NaN, or nothing in 12 min
   for i in $(seq 1 72); do
     sleep 10
-    if ! pgrep -f train_torchtpu.py > /dev/null; then say "training died"; return 1; fi
+    if ! trainer_running; then say "training died"; return 1; fi
     if grep "{'step'" /workspace/torch_train.log | grep -qi nan; then say "NaN loss"; return 1; fi
     [ "$(grep -c "{'step'" /workspace/torch_train.log)" -ge 2 ] && return 0
   done
@@ -113,7 +114,7 @@ T0=$(date +%s)
 checked=0
 while [ $(( $(date +%s) - T0 )) -lt 5400 ]; do
   sleep 30
-  if ! pgrep -f train_torchtpu.py > /dev/null; then
+  if ! trainer_running; then
     say "new run died"; failed w; safe_relaunch; say "PAUSE_CFG_DONE"; exit 0
   fi
   if [ $checked = 0 ] && [ $(( $(date +%s) - T0 )) -ge 1500 ]; then

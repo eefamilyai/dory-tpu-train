@@ -13,12 +13,13 @@ Continued pretraining of **Dory 2.0 4B** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4
 | tokamax GDN-2 kernel, fp32 | ~6.0k, but **inexact on fast-forgetting heads** |
 | exact grouped kernel (`gated_delta_net`), fp32 | ~6.5k |
 | grouped kernel, bf16 inputs + `two_pass_bf16`, chunk 128 | ~8.8k |
-| + `BATCH=2 ACCUM=1` (same tokens per step) | **~10.1k** |
+| + `BATCH=2 ACCUM=1` (same tokens per step) | ~10.1k |
+| + unpadded GDN kernels (tokamax patch) | **~12.8k** (4-chip bench median; live run not yet measured) |
 
 - These are medians normalised to the average loop mix, after the compile warmup (`tools/speed_norm.py`).
 - At 2 loops on free chips the final setting runs ~12.5k tok/s between layer-group switches, with the chips **98% busy** (`scripts/bench_series.sh`).
 - The next gains are inside the kernel: value-head padding and layout copies (docs/RESEARCH.md 3.3c).
-- **Prepared, not yet tested on a TPU:** unpadded GDN kernels via a small tokamax patch (`scripts/nopad_test.sh`, docs/RUNBOOK.md "Optional: unpadded GDN kernels"). Guess: 8-15% faster.
+- **Unpadded GDN kernels** (a small tokamax patch, on by default in `scripts/launch.sh`): tested on TPU on 2026-12-30, bit-identical loss, +27% median tok/s at the same settings (docs/RUNBOOK.md "Unpadded GDN kernels").
 
 ## What the 2026-12-30 run produced: read before training again
 | test (CPU, exact delta rule) | released model | after 50M tokens (Kaggle) | after 529M tokens (TPU) |

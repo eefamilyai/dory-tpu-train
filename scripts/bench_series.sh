@@ -4,6 +4,7 @@
 # chips' busy share, tools/xp_gapcause.py for what the host does while they are idle).
 # Training must be stopped. Log: $B/series.log
 set -u
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_proc.sh"
 S=$(dirname $(readlink -f $0))
 B=${BENCH_DIR:-/tmp/dory/bench}
 V=${VTORCH:-$HOME/venv312/bin}
@@ -16,7 +17,7 @@ cap() {
     [ "${n:-0}" -ge 20 ] && break
     sleep 10
   done
-  pgrep -f train_torchtpu.py > /dev/null || return
+  trainer_running || return
   timeout 120 $V/python -m jax.collect_profile ${DORY_PROFILER_PORT:-9012} 6000 --log_dir $B/prof_$1 --no_perfetto_link > /dev/null 2>&1
   say "$1 profile: $(ls -t $B/prof_$1/plugins/profile/*/*.xplane.pb 2>/dev/null | head -1)"
 }

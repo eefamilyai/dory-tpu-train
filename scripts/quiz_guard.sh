@@ -10,6 +10,7 @@
 #   fail: ARC or MMLU more than DROP below the baseline. Two fails in a row stop training at once;
 #         resume from last_good_state.pt after fixing the data. Results: /tmp/dory/quiz_log.jsonl
 set -u
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_proc.sh"
 S=$(cd "$(dirname "$0")" && pwd)
 R=$S/..
 PY=${VTORCH:-$HOME/venv312/bin}/python
@@ -46,7 +47,7 @@ last=$(stat -c %Y "$ST")
 fails=0
 while true; do
   sleep 60
-  pgrep -f train_torchtpu.py > /dev/null || { say "training is not running; guard exits"; exit 0; }
+  trainer_running || { say "training is not running; guard exits"; exit 0; }
   now=$(stat -c %Y "$ST" 2>/dev/null || echo "$last")
   [ "$now" -gt "$last" ] || continue
   last=$now
@@ -66,7 +67,7 @@ while true; do
     say "step $STEP: ARC $A, MMLU $M: BELOW baseline ($BA, $BM) - $DROP (fail $fails of 2)"
     if [ $fails -ge 2 ]; then
       say "STOPPING training: two failed quizzes in a row. Last good state: $GOOD"
-      TR=$(pgrep -f "bin/torchrun --standalone" | head -1)
+      TR=$(torchrun_pid)
       [ -n "$TR" ] && kill -TERM "$TR"
       exit 2
     fi
