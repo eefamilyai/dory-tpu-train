@@ -457,6 +457,16 @@ Greedy replies to MMLU prompts:
 - **Risk:** in-kernel matmuls with N=32 or contraction 64, the `kg` transpose `[BT,64]→[64,BT]`, and lane concatenation of 32-wide pieces (native out). The TPU test tries K-only, V-only and both, so a partial win survives a lowering failure.
 - **Test on TPU** (`scripts/nopad_test.sh`): ~5 min on one chip comparing every config with the upstream path (same math, so the relative difference must be ≤ 1e-5), then a 4-chip A/B with `bench_run.sh` if one config is ≥ 3% faster.
 
+### 4.9 Data format for the next run: DORY_MIX=v3 (prepared 2026-12-30)
+- **Chat-format sources:** chat, zh_chat, eq, math_reason, reason_math, science, logic and reason_code, plus the new nemo_chat (NVIDIA Nemotron-Post-Training-Dataset-v2: chat, math, code and stem splits; gated).
+  - They go through the tokenizer's chat template. The loss mask is 1 on each assistant reply, its `<|im_end|>` included, and 0 on system/user turns and the template scaffolding.
+  - `<think>` traces become `reasoning_content` with `enable_thinking=True`; other rows use `enable_thinking=False`.
+  - A turn whose rendering is not a prefix of the full conversation is masked, so the template's history-thinking truncation can't misalign it.
+- **Shares:** 58% chat-format, 42% raw text.
+- **Checked offline** with the real tokenizer and template on a few made-up conversations: only the reply tokens are trained, including the thinking. Not yet run on real data.
+- **Fail-fast:** a gated source that can't be opened stops the trainer at start, because `Blocks` would otherwise retry it forever. A source that renders 5000 rows in a row to nothing raises an error.
+- **Quiz guard** (`scripts/quiz_guard.sh`): quizzes the baseline, then every save. A passing save is kept as `last_good_state.pt`. Two saves in a row more than 0.08 below the baseline stop training.
+
 ### 4.8 End of the run (2026-12-30)
 - Training stopped at the 12:22 save: step 82,985, 528.9M tokens.
 - The merged model was built on the VM (`/workspace/final`, 8.2 GB). Only its small files reached the bucket: the VM's service account could not write (LESSONS 21), and the Cloud Shell relay ran at ~100 KB/s (LESSONS 23).

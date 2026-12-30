@@ -2,7 +2,7 @@
 train_torchtpu.evaluate(): chat prompt, "Answer with only the letter.", argmax over the letter tokens,
 loops=2, exact torch delta rule on CPU. ARC-Challenge test + MMLU test (seed-0 shuffles).
   TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu python mcq_check.py WHICH N [trainer_state.pt]     WHICH = base | trained
-Writes /tmp/dory/mcq_<WHICH>.json."""
+Writes /tmp/dory/mcq_<WHICH>.json, or $MCQ_OUT."""
 import json
 import os
 import sys
@@ -50,9 +50,10 @@ if WHICH == "trained":
     for n, p in model.model.layers.named_parameters():
         p.data.copy_(st["weights"][f"model.layers.{n}"])
     info = f"trained step {st['step']}, {st['tokens'] / 1e6:.1f}M tokens"
+    step_tokens = {"step": int(st["step"]), "tokens": int(st["tokens"])}
     del st
 print(info, flush=True)
-res = {"which": WHICH, "info": info}
+res = {"which": WHICH, "info": info, "n": N, **(step_tokens if WHICH == "trained" else {})}
 with torch.no_grad():
     for name, items in sets.items():
         right, t0 = 0, time.time()
@@ -64,5 +65,5 @@ with torch.no_grad():
                 print(f"  {name} {i + 1}/{len(items)} acc {right / (i + 1):.3f} ({time.time() - t0:.0f}s)", flush=True)
         res[name] = right / len(items)
         print(f"{WHICH} {name}: {right}/{len(items)} = {right / len(items):.3f}", flush=True)
-json.dump(res, open(f"/tmp/dory/mcq_{WHICH}.json", "w"), indent=1)
+json.dump(res, open(os.environ.get("MCQ_OUT", f"/tmp/dory/mcq_{WHICH}.json"), "w"), indent=1)
 print("MCQ_DONE", flush=True)

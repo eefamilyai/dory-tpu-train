@@ -1,4 +1,11 @@
-"""Continue pretraining Dory 2.0: next-token loss on raw text, updating the model's own weights.
+"""Continue training Dory 2.0, updating the model's own weights.
+
+Data format (DORY_MIX):
+  v1 / v2  every source as plain text, loss on every token. This eroded the released model's chat
+           answer format on 2026-12-30 (docs/LESSONS.md 16-17). Kept for comparison only.
+  v3       dialogue and question/answer sources go through the tokenizer's chat template, loss on
+           the assistant tokens only; reasoning traces become the template's thinking part. Raw text
+           sources (web, wiki, books, code, ...) stay plain text with loss on every token.
 
 Benchmark and tuning switches (all off by default; added 2026-12-30, see docs/RESEARCH.md 3.3c):
   DORY_BENCH_STEPS=N   stop after N steps and never save (scripts/bench_run.sh); records carry "wall"
@@ -55,8 +62,25 @@ MIX_V2 = [("math", 0.08), ("math_reason", 0.06), ("reason_math", 0.06),
           ("web", 0.11), ("wiki", 0.05), ("code", 0.09), ("chat", 0.05),
           ("zh_web", 0.07), ("zh_wiki", 0.03), ("zh_lit", 0.04), ("zh_chat", 0.03),
           ("books", 0.04), ("eq", 0.04), ("teach", 0.05)]
+# DORY_MIX=v3 (2026-12-30): v2's sources plus NVIDIA's post-training data for this model family,
+# ~58% in chat format (CHAT_SOURCES, assistant-only loss), ~42% raw text.
+MIX_V3 = [("nemo_chat", 0.10), ("math_reason", 0.06), ("reason_math", 0.06), ("science", 0.07),
+          ("logic", 0.05), ("reason_code", 0.06), ("chat", 0.05), ("zh_chat", 0.04), ("eq", 0.04),
+          ("math", 0.06), ("web", 0.09), ("wiki", 0.04), ("code", 0.07), ("zh_web", 0.06),
+          ("zh_wiki", 0.03), ("zh_lit", 0.03), ("books", 0.04), ("teach", 0.05)]
+CHAT_SOURCES = {"nemo_chat", "math_reason", "reason_math", "science", "logic", "reason_code",
+                "chat", "zh_chat", "eq"}
 if os.environ.get("DORY_MIX") == "v2":
     MIX = MIX_V2
+if os.environ.get("DORY_MIX") == "v3":
+    MIX = MIX_V3
+# DORY_DROP=a,b: leave these sources out and rescale the others (same on every rank).
+_DROP = {x for x in os.environ.get("DORY_DROP", "").split(",") if x}
+if _DROP:
+    MIX = [(n, s) for n, s in MIX if n not in _DROP]
+    MIX = [(n, s / sum(x for _, x in MIX)) for n, s in MIX]
+CHAT_FORMAT = os.environ.get("DORY_MIX") == "v3"
+GATED_SOURCES = {"nemo_chat"}  # need the owner's acceptance on Hugging Face and HF_TOKEN
 assert abs(sum(s for _, s in MIX) - 1) < 1e-9, sum(s for _, s in MIX)
 # DORY_FRESH_DATA=1: each relaunch starts every source at a random shard (and a random
 # offset for single-file sources) instead of re-reading the head of the stream. Rows of the
@@ -123,6 +147,8 @@ def local_stream(name):
 
 
 def stream(name):
+    if CHAT_FORMAT and name in CHAT_SOURCES:
+        return chat_stream(name)
     if LOCAL_DATA and os.path.isdir(os.path.join(LOCAL_DATA, name)):
         return local_stream(name)
     if name == "math":
@@ -233,6 +259,221 @@ NEW_SOURCES = {
 }
 
 
+# ------------------------------------------- DORY_MIX=v3: chat-format sources
+# Each chat mapper returns {"text": json of {"messages": [...], "think": bool}}; render_chat()
+# applies the tokenizer's chat template and masks everything but the assistant replies.
+
+def split_think(text):
+    """'<think>trace</think>answer' -> (trace, answer). No tags -> ('', text)."""
+    text = (text or "").strip()
+    if "</think>" in text:
+        head, tail = text.split("</think>", 1)
+        return head.replace("<think>", "").strip(), tail.strip()
+    return "", text
+
+
+def _conv(messages, think=False):
+    return {"text": json.dumps({"messages": messages, "think": think}, ensure_ascii=False)}
+
+
+def qa_chat(question, answer, reasoning=None):
+    """One user question and one assistant answer; a <think> trace in the answer becomes the
+    template's reasoning part. Empty text (skipped) if either side is missing."""
+    question = (question or "").strip()
+    if reasoning is None:
+        reasoning, answer = split_think(answer)
+    answer = (answer or "").strip()
+    if not question or not answer:
+        return {"text": ""}
+    msg = {"role": "assistant", "content": answer}
+    if reasoning:
+        msg["reasoning_content"] = reasoning.strip()
+    return _conv([{"role": "user", "content": question}, msg], think=bool(reasoning))
+
+
+def turns_chat(turns, first_context=""):
+    """[(role, text), ...] -> alternating user/assistant messages (same-role runs merged)."""
+    msgs = []
+    for role, said in turns:
+        said = (said or "").strip()
+        if not said or role not in ("user", "assistant"):
+            continue
+        if msgs and msgs[-1]["role"] == role:
+            msgs[-1]["content"] += "\n\n" + said
+        else:
+            msgs.append({"role": role, "content": said})
+    while msgs and msgs[0]["role"] != "user":
+        msgs.pop(0)
+    if first_context and msgs:
+        msgs[0]["content"] = f"{first_context}\n\n{msgs[0]['content']}"
+    if not any(m["role"] == "assistant" for m in msgs):
+        return {"text": ""}
+    return _conv(msgs)
+
+
+_THINK_SWITCHES = ("detailed thinking on", "detailed thinking off", "/think", "/no_think", "")
+
+
+def messages_chat(row):
+    """Rows with a `messages` list (ultrachat, Nemotron post-training data). A system message that
+    only switches thinking on/off is dropped: the template's enable_thinking does that."""
+    msgs, think = [], False
+    reasoning_field = (row.get("reasoning") or "").strip()
+    for m in row.get("messages") or []:
+        role, content = m.get("role"), m.get("content") or ""
+        if role == "system":
+            if content.strip().lower() in _THINK_SWITCHES:
+                continue
+            msgs.append({"role": "system", "content": content.strip()})
+        elif role == "assistant":
+            trace, answer = split_think(content)
+            msg = {"role": "assistant", "content": answer}
+            if trace:
+                msg["reasoning_content"] = trace
+                think = True
+            msgs.append(msg)
+        elif role == "user":
+            msgs.append({"role": "user", "content": content.strip()})
+    # Nemotron rows mark reasoning with "on"/"off"; a longer value would be the trace itself
+    if reasoning_field.lower() not in ("on", "off", "") and msgs and msgs[-1]["role"] == "assistant" \
+            and "reasoning_content" not in msgs[-1]:
+        msgs[-1]["reasoning_content"] = reasoning_field
+        think = True
+    if not any(m["role"] == "assistant" and m["content"] for m in msgs):
+        return {"text": ""}
+    return _conv(msgs, think)
+
+
+def esconv_chat(row):
+    try:
+        d = json.loads(row.get("text") or "{}")
+    except ValueError:
+        return {"text": ""}
+    turns = [("user" if t.get("speaker") in ("seeker", "usr", "user") else "assistant",
+              t.get("content") or t.get("text")) for t in d.get("dialog", [])]
+    situation = d.get("situation")
+    return turns_chat(turns, f"(My situation: {situation})" if situation else "")
+
+
+def proofwriter_chat(row):
+    proof = (row.get("allProofs") or "").strip()
+    answer = f"{proof}\n\nAnswer: {row['answer']}" if proof else f"Answer: {row['answer']}"
+    return qa_chat(f"{row['theory']}\n\nQuestion: {row['question']}", answer, reasoning="")
+
+
+def logi_glue_chat(row):
+    question = (row.get("input") or f"Context: {row.get('context', '')}\nQuestion: {row.get('question', '')}")
+    proof = (row.get("proof") or "").strip()
+    answer = row.get("answer_text", "")
+    return qa_chat(question, f"{proof}\n\nAnswer: {answer}" if proof else f"Answer: {answer}", reasoning="")
+
+
+def logical_pool_chat(row):
+    if "premises" in row:
+        return qa_chat(f"{row['premises']}\n\nConclusion: {row['conclusion']}\n"
+                       "Does the conclusion follow from the premises?", f"{row['answer']}", reasoning="")
+    return qa_chat(f"{row['context']}\n\nQuestion: {row['question']}", f"{row['label']}", reasoning="")
+
+
+def code_chat(row):
+    answer = row.get("output") or ""
+    if row.get("solution") and row["solution"] not in answer:
+        answer = f"{answer}\n\n{row['solution']}"
+    return qa_chat(row.get("input"), answer)
+
+
+NEMO_SPLITS = ("chat", "math", "code", "stem")  # English splits of Nemotron-Post-Training-Dataset-v2
+
+
+def chat_stream(name):
+    """v3 streams for CHAT_SOURCES: same datasets as v2 (and the local copies, if any), mapped to
+    chat messages instead of plain text."""
+    local = os.path.join(LOCAL_DATA, name) if LOCAL_DATA else ""
+    local = local if local and os.path.isdir(local) else ""
+    m = _map_text
+    if name == "nemo_chat":  # gated on Hugging Face: accept its terms and set HF_TOKEN on the VM
+        return _mix([m(_hf("nvidia/Nemotron-Post-Training-Dataset-v2", split=sp), messages_chat)
+                     for sp in NEMO_SPLITS])
+    if name == "math_reason":
+        return m(_hf("nvidia/OpenMathReasoning", "default", split="cot"),
+                 lambda r: qa_chat(r["problem"], r["generated_solution"]))
+    if name == "reason_math":
+        a = (_local("parquet", f"{local}/openr1/*.parquet") if local
+             else _hf("open-r1/OpenR1-Math-220k", "default", split="train"))
+        b = (_local("parquet", f"{local}/prism/*.parquet") if local
+             else _hf("nvidia/Nemotron-PrismMath", split="train"))
+        # the hub streams need explicit columns, as in stream() above
+        a = a.map(messages_chat, remove_columns=list(a.column_names) if local else OPENR1_COLUMNS)
+        b = b.map(lambda r: qa_chat(r["problem"], r["solution"]),
+                  remove_columns=list(b.column_names) if local else ["id", "problem", "solution"])
+        return _mix([a, b])
+    if name == "science":
+        return m(_hf("nvidia/OpenScience", "OS-Q3-235B-4", split="train"),
+                 lambda r: qa_chat(r["input"], r["output"]))
+    if name == "logic":
+        parts = []
+        for cfg in ("proofwriter", "folio", "rulebert", "logicNLI", "logiQA"):
+            ds = (_local("json", f"{local}/logi_glue_{cfg}.jsonl") if local
+                  else _hf("logicreasoning/logi_glue", cfg, split="train"))
+            parts.append(m(ds, logi_glue_chat))
+        ds = _local("parquet", f"{local}/proofwriter/*.parquet") if local else _hf("tasksource/proofwriter", split="train")
+        parts.append(m(ds, proofwriter_chat))
+        ds = (_local("json", f"{local}/pool.jsonl") if local
+              else _hf("Emulated-Inc/logical-reasoning-training-pool", split="train"))
+        parts.append(m(ds, logical_pool_chat))
+        ds = (_local("json", f"{local}/krynex/*.jsonl") if local
+              else _hf("KrynexLabs/KrynexAI-Math-Logic-Reasoning-55k", split="train"))
+        ds = ds.filter(lambda row: row.get("subcategory") == "logic")
+        parts.append(m(ds, lambda r: qa_chat(r["problem"], f"Answer: {r['answer']}", reasoning=r.get("reasoning") or "")))
+        return _mix(parts)
+    if name == "reason_code":
+        ds = (_local("parquet", f"{local}/*.parquet") if local
+              else _hf("nvidia/OpenCodeReasoning", "split_0", split="split_0"))
+        return m(ds, code_chat)
+    if name == "chat":
+        return m(_hf("HuggingFaceH4/ultrachat_200k", split="train_sft"), messages_chat)
+    if name == "zh_chat":
+        def cqia(r):
+            q = "\n".join(x for x in (r.get("instruction"), r.get("input")) if x)
+            return qa_chat(q, r.get("output"), reasoning="")
+        return _mix([m(_hf("m-a-p/COIG-CQIA", c, split="train"), cqia) for c in CQIA_CONFIGS])
+    if name == "eq":
+        return _mix([
+            m(_hf("thu-coai/esconv", split="train"), esconv_chat),
+            m(_hf("Estwld/empathetic_dialogues_llm", split="train"),
+              lambda r: turns_chat([(x.get("role"), x.get("content")) for x in r.get("conversations") or []])),
+            m(_hf("allenai/prosocial-dialog", split="train"),
+              lambda r: qa_chat(r.get("context"), r.get("response"), reasoning="")),
+        ])
+    raise ValueError(f"no chat stream for {name}")
+
+
+def render_chat(text, tok):
+    """Chat template over the messages; mask = 1 on each assistant reply (its end-of-turn token
+    included), 0 on the system/user turns and template scaffolding. A turn whose rendering is not
+    a prefix of the full conversation (e.g. earlier thinking that the template drops) is masked."""
+    if not text:
+        return None
+    d = json.loads(text)
+    msgs, kw = d["messages"], {"tokenize": False, "enable_thinking": bool(d.get("think"))}
+    full = tok.apply_chat_template(msgs, **kw)
+    spans = []
+    for k, msg in enumerate(msgs):
+        if msg["role"] != "assistant" or k == 0:
+            continue
+        before = tok.apply_chat_template(msgs[:k], add_generation_prompt=True, **kw)
+        upto = tok.apply_chat_template(msgs[:k + 1], **kw)
+        if full.startswith(upto) and upto.startswith(before) and len(upto) > len(before):
+            spans.append((len(before), len(upto)))
+    if not spans:
+        return None
+    enc = tok(full, add_special_tokens=False, return_offsets_mapping=True)
+    mask = [int(any(a <= start < b for a, b in spans)) for start, _ in enc["offset_mapping"]]
+    if not any(mask):
+        return None
+    return enc["input_ids"] + [tok.eos_token_id], mask + [0]
+
+
 def row_key(row):
     return hashlib.md5(repr(sorted((k, str(v)[:300]) for k, v in row.items())).encode()).hexdigest()
 
@@ -331,7 +572,14 @@ def logic_stream():
 
 
 def render(name, row, tok):
-    """One training document as token ids (ending in EOS), or None to skip."""
+    """One training document as (token ids ending in EOS, loss mask), or None to skip.
+    The mask is 1 where the token is trained on: every token for plain text, the assistant
+    tokens for chat-format sources (DORY_MIX=v3)."""
+    if CHAT_FORMAT and name in CHAT_SOURCES:
+        out = render_chat(row.get("text"), tok)
+        if out and len(out[0]) > 6144:  # a reasoning trace cut off before its conclusion
+            return None
+        return out
     if name == "reason_code":
         answer = row.get("output") or ""
         if row.get("solution") and row["solution"] not in answer:
@@ -345,7 +593,7 @@ def render(name, row, tok):
     # A reasoning trace cut off before its conclusion teaches the wrong thing.
     if name in ("reason_math", "reason_code", "math_reason", "science", "logic") and len(ids) > 6144:
         return None
-    return ids
+    return ids, [1] * len(ids)
 
 
 class Blocks:
@@ -354,7 +602,7 @@ class Blocks:
     def __init__(self, name, tok, length, rank, world, skip, seed):
         self.name, self.tok, self.length = name, tok, length
         self.rank, self.world, self.skip, self.seed = rank, world, skip, seed
-        self.buffer = []
+        self.buffer, self.mbuf = [], []
         self.rows = self._rows()
 
     def _rows(self):
@@ -389,25 +637,36 @@ class Blocks:
                 time.sleep(20)
 
     def next(self):
+        """(block of token ids, its loss mask), both self.length long."""
+        skipped = 0
         while len(self.buffer) < self.length:
-            ids = render(self.name, next(self.rows), self.tok)
-            if ids:
-                self.buffer.extend(ids)
+            out = render(self.name, next(self.rows), self.tok)
+            if out:
+                self.buffer.extend(out[0])
+                self.mbuf.extend(out[1])
+                skipped = 0
+            else:
+                skipped += 1
+                if skipped > 5000:  # e.g. a chat template that never matches: fail, don't hang
+                    raise RuntimeError(f"source {self.name}: 5000 rows in a row rendered to nothing")
         block, self.buffer = self.buffer[:self.length], self.buffer[self.length:]
-        return block
+        mask, self.mbuf = self.mbuf[:self.length], self.mbuf[self.length:]
+        return block, mask
 
 
 def heldout_blocks(tok, length, per_source):
     """Fixed blocks from the head of each stream; training skips these rows."""
     out = {}
     for name, _ in MIX:
-        buffer, blocks = [], []
+        buffer, mbuf, blocks = [], [], []
         for i, row in enumerate(stream(name)):
-            ids = render(name, row, tok) if i < 500 else None
-            buffer.extend(ids or [])
+            out = render(name, row, tok) if i < 500 else None
+            if out:
+                buffer.extend(out[0])
+                mbuf.extend(out[1])
             while len(buffer) >= length and len(blocks) < per_source:
-                blocks.append(buffer[:length])
-                buffer = buffer[length:]
+                blocks.append((buffer[:length], mbuf[:length]))
+                buffer, mbuf = buffer[length:], mbuf[length:]
             if len(blocks) >= per_source or i >= 500:
                 break
         out[name] = blocks
@@ -444,12 +703,14 @@ def evaluate(model, heldout, choice_sets, device, rank, world):
     result = {}
     for name, blocks in heldout.items():
         acc = torch.zeros(2, device=device)
-        for block in blocks[rank::world]:
+        for block, mask in blocks[rank::world]:
             ids = torch.tensor([block], device=device)
+            keep = torch.tensor(mask[1:], device=device).bool()
+            targets = torch.where(keep, ids[0, 1:], torch.full_like(ids[0, 1:], -100))
             hidden = model(ids, loops=2)
             logits = model.logits(hidden[:, :-1]).float()
-            acc[0] += F.cross_entropy(logits[0], ids[0, 1:], reduction="sum")
-            acc[1] += ids.shape[1] - 1
+            acc[0] += F.cross_entropy(logits[0], targets, ignore_index=-100, reduction="sum")
+            acc[1] += keep.sum()
         dist.all_reduce(acc)
         result[f"loss_{name}"] = round((acc[0] / acc[1]).item(), 4)
     for name, items in choice_sets.items():
@@ -593,8 +854,17 @@ def main():
         eval_seconds = time.time() - eval_start
         note(rank, f"BEFORE {before}")
 
+    for name, _ in MIX:  # fail now, not hang: Blocks retries a broken stream forever
+        if name in GATED_SOURCES:
+            try:
+                next(iter(stream(name)))
+            except Exception as error:
+                raise SystemExit(f"cannot open source {name} ({error!r:.300}). Accept the dataset's terms "
+                                 f"on huggingface.co and set HF_TOKEN, or relaunch with DORY_DROP={name}")
     sources = {name: Blocks(name, tok, args.seq, rank, world, skip=500, seed=1000 + step)
                for name, _ in MIX}
+    note(rank, f"data mix {os.environ.get('DORY_MIX', 'v1')}: " + ", ".join(f"{n} {s:.3f}" for n, s in MIX)
+         + (" (chat-format sources: assistant tokens only)" if CHAT_FORMAT else ""))
     names, shares = zip(*MIX)
     seq_len = args.seq
     next_grow = step + args.seq_grow_steps
@@ -664,19 +934,28 @@ def main():
         for g in optimizer.param_groups:  # fresh optimizer per group, so warm up again
             g["lr"] = args.lr * min(1.0, (in_group + 1) / 8)
         for micro in range(args.accum):
-            rows = []
+            rows, masks = [], []
             for _ in range(args.batch):
                 name = shared.choices(names, shares)[0]
-                rows.append(sources[name].next())
+                block, mask = sources[name].next()
+                rows.append(block)
+                masks.append(mask)
             ids = torch.tensor(rows, device=device)
             hidden = model(ids, loops=loops)
             loss = 0.0
             targets = ids[:, 1:]
+            if CHAT_FORMAT:  # train on assistant tokens only in chat-format blocks
+                keep = torch.tensor(masks, device=device)[:, 1:].bool()
+                targets = torch.where(keep, targets, torch.full_like(targets, -100))
+                counted = keep.sum().clamp(min=1)
+            else:
+                counted = targets.numel()
             for i in range(0, targets.shape[1], 256):  # lm_head in pieces to save memory
                 logits = model.logits(hidden[:, i:min(i + 256, targets.shape[1])]).float()
                 loss = loss + F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
-                                              targets[:, i:i + 256].reshape(-1), reduction="sum")
-            loss = loss / targets.numel()
+                                              targets[:, i:i + 256].reshape(-1),
+                                              ignore_index=-100, reduction="sum")
+            loss = loss / counted
             (loss / args.accum).backward()
             running += loss.detach()
             count += 1

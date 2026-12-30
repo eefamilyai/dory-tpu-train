@@ -28,7 +28,7 @@ Continued pretraining of **Dory 2.0 4B** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4
 | ARC / MMLU, cloze, 200 questions each | 0.475 / 0.39 | – | 0.415 / 0.345 (at 436M) |
 
 - Held-out text loss improved on every domain, but **the chat answer format collapsed and knowledge did not improve**. The cause is plain-text training on a chat-tuned model.
-- Fix the data format and run `tools/mcq_check.py` on every save before the next long run (docs/LESSONS.md 16-17).
+- **Fixed for the next run:** `DORY_MIX=v3` (chat template, loss on assistant replies only, plus NVIDIA's post-training data) and `scripts/quiz_guard.sh` (quiz on every save, stops training if scores fall). Both are untested on TPU as of 2026-12-30. See docs/RUNBOOK.md.
 
 ## Layout
 ```

@@ -96,7 +96,22 @@ tail -f /workspace/torch_train.log
 
 **Optional, measured neutral:** `DORY_GC=50` (manual garbage collection) and `DORY_FROZEN_CACHE=1` (cached fp32 copies of frozen small weights). Both made no difference at batch 2, but may help if a change makes the host the bottleneck again.
 
-**Before a long run, fix the data format (not done yet).** The trainer renders all data as plain text, and on 2026-12-30 that destroyed the chat answer format (LESSONS.md 16-17). Render dialogue sources with the tokenizer's chat template, and run the quiz on every save:
+**Data format: use `DORY_MIX=v3` (the launch.sh default).** On 2026-12-30 plain-text training (v2) destroyed the chat answer format (LESSONS.md 16-17).
+- v3 renders the dialogue and question/answer sources with the tokenizer's chat template and trains on the assistant replies only. Reasoning traces become the template's thinking part.
+- About 42% stays raw text (web, wiki, books, code, Chinese web/wiki/literature, textbooks).
+- It adds NVIDIA's post-training data for this model family (`nvidia/Nemotron-Post-Training-Dataset-v2`, English splits). That dataset is gated: accept its terms on huggingface.co with the account whose token the VM uses, then `export HF_TOKEN=...` before launch.sh. Without it the trainer stops at start with a clear message; `DORY_DROP=nemo_chat` runs without it.
+- The log line `data mix v3: ...` at start shows the shares in use.
+
+**Run the quiz guard next to training, from the start:**
+```bash
+BUCKET=gs://my-dory-ckpt nohup bash scripts/quiz_guard.sh > /tmp/dory/quiz_guard.log 2>&1 &
+```
+- It first quizzes the start point as the baseline, then each new save: ARC-Challenge and MMLU, 100 questions each, answer with one letter, on CPU cores the trainer does not use.
+- A save that passes is kept as `/workspace/out/last_good_state.pt`, and uploaded to `$BUCKET/last_good_state.pt` when BUCKET is set.
+- Two saves in a row more than 0.08 below the baseline stop training.
+- Results go to `/tmp/dory/quiz_log.jsonl`.
+
+The same quiz by hand:
 ```bash
 TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu taskset -c 150-179 nice -n 19 \
   ~/venv312/bin/python tools/mcq_check.py trained 100 /workspace/out/trainer_state.pt   # also run once with: base 100
