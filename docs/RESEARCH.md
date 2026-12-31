@@ -488,6 +488,120 @@ Greedy replies to MMLU prompts:
 - **Loop gap (same day, step 32,077, same 100+100 quiz items):** 1 loop ARC 0.67 / MMLU 0.63, 2 loops 0.82 / 0.72, 4 loops 0.88 / 0.70. The 1-loop gap is large, which supports loop self-distillation ([RL_PLAN.md](RL_PLAN.md) Phase 2). The released model's 1-loop score hasn't been measured, so part of the gap may be by design.
 - **Not adopted (review sent to DeepSeek):** the v4 draft (long-context tasks at 4K, middle-truncated). Cutting the middle of long-doc QA keeps answers whose evidence was removed, which trains the model to answer without support. At 4K almost no long example fits whole.
 
+### 4.11 Mix v4 (2026-12-31)
+**Why.** Held-out loss fell suspiciously fast on some sources (logic 1.78 to 0.07). The v3 pipeline repeated and leaked data:
+1. `interleave_datasets(..., stopping_strategy="all_exhausted")` with equal weights recycled small sets: ESConv (910 dialogues) was seen about 15 times, COIG-CQIA `ruozhiba` (240 rows) about 38 times, FOLIO (about 1,000 rows) about 10 times.
+2. `Blocks._rows` restarted a source that ran out, forever.
+3. The same data came twice: ProofWriter through `logicreasoning/logi_glue` and `tasksource/proofwriter`, and RuleTaker (the same theories) through `Emulated-Inc/logical-reasoning-training-pool`.
+4. Held-out rows were the first 500 of each stream, excluded by exact row hash, so near-copies leaked: ProofWriter has about 12 questions per theory, OpenMathReasoning about 10 solutions per problem, OpenScience 4 answers per question, OpenCodeReasoning about 20 solutions per problem.
+
+**How v4 fixes it** (`train/data_v4.py`): a seeded sampler per source drops parts that run out; a group key (the first user message, or the theory, premise, story or original question; digits, case and punctuation ignored) decides the held-out split (1% of groups), the chip and a cap of rows per group (1 unless noted); exact duplicates are dropped within a source; rows that overlap a test set are dropped (4.12).
+
+**The table.** Part percentages are shares of the source's tokens.
+
+| source | share | format | parts |
+|---|---|---|---|
+| nemo_chat | 6% | chat | nvidia/Nemotron-Post-Training-Dataset-v2: chat, math, code, stem (25% each) |
+| d_math | 8% | chat | nvidia/OpenMathReasoning cot, open-r1/OpenR1-Math-220k, zwhe99/DeepMath-103K (a third each) |
+| d_science | 4% | chat | nvidia/OpenScience OS-Q3-235B-4, open-r1/Mixture-of-Thoughts science (half each) |
+| d_code | 4% | chat | nvidia/OpenCodeReasoning split_0, open-r1/Mixture-of-Thoughts code (half each) |
+| d_general | 3% | chat | glaiveai/reasoning-v1-20m (first 300k rows), a-m-team/AM-Thinking-v1-Distilled, facebook/natural_reasoning (first 200k, no trace) (a third each) |
+| logic | 25% | chat | tasksource/proofwriter 43% (cap 2), hitachi-nlp/FLD.v2 star 21% and default 15%, logi_glue alpha_nli 5%, anli 4%, logiQA 2%, abduction_animal 2%, cluttr 1%, logicNLI 1%, adv 0.3% (cap 2), K-and-K/knights-and-knaves 2ppl-8ppl 5%, KrynexAI logic rows 1% |
+| math | 7% | raw | HuggingFaceTB/finemath: finemath-4plus, infiwebmath-4plus |
+| math_sft | 10% | chat | orca-math-word-problems-200k 78%, MetaMathQA 19% (cap 3), GSM8K train 2% |
+| zh_math | 2% | chat | Calc-ape210k 91%, GSM8K_zh 9% (only its `split == "train"` rows) |
+| eq | 4% | chat | allenai/prosocial-dialog 79%, Estwld/empathetic_dialogues_llm 21% |
+| eq_counsel | 4% | chat | augesc 44%, nart-100k-synthetic 44% (first 40k rows), MentalChat16K 9%, CPsyCoun 3% |
+| eq_social | 2% | chat | go_emotions 82%, ExploreToM 18% (cap 2 per story) |
+| zh_distill | 3% | chat | Congliu/Chinese-DeepSeek-R1-Distill-data-110k |
+| zh_chat | 1% | chat | COIG-CQIA: finance, wiki, exam, zhihu, douban, coig_pc, chinese_traditional |
+| zh_web, zh_wiki | 2%, 1% | raw | as v3 |
+| web, wiki, books | 4%, 1%, 1% | raw | as v3 |
+| teach | 3% | raw | cosmopedia: openstax 38%, stories 38%, khanacademy 23% |
+| code | 3% | raw | codeparrot-clean (grouped on the text after the licence header and imports) |
+| chat | 2% | chat | ultrachat |
+
+Left out: logi_glue `proofwriter`, `rulebert` and `folio`, the Emulated-Inc pool, `tasksource/folio`, ESConv, the Chinese literature sources, and the COIG-CQIA sets `ruozhiba`, `human_value`, `wikihow`, `xhs`, `logi_qa` and `segmentfault`. `MiniMaxAI/SynLogic` is answer-only and kept for RL.
+
+**Weights.** A part's weight is its usable tokens (after grouping, caps, limits and the length limit), cut to what the whole source needs in one run. So parts that can run out are weighted by their size and run out together, and very large ones (stories, AM-Thinking) don't crowd out the others.
+
+**Supply.** A 20-hour run at about 12k tokens/s is about 880M tokens. Usable tokens were estimated from row and group counts times the mean rendered length of about 200 rows per part, so they are rough (perhaps +-30%).
+
+| source | usable | how it was estimated | needs (share x 880M) | runs out |
+|---|---|---|---|---|
+| eq_social | 2.5M | go_emotions 42.8k groups x 47 tokens; ExploreToM 621 stories x 2 x 365 | 18M | **about 3 h** |
+| eq | 10M | empathetic 19.5k x 109; prosocial 119k x 65 | 35M | **about 5.5 h** |
+| logic | 74M | proofwriter 44k theories x 2 x 359; FLD 60k x 370-510; logi_glue 75k rows after grouping x 100-360; knights 6.2k; Krynex 3.3k | 220M | **about 6.5 h** |
+| math_sft | 52M | orca 158k x 261; MetaMath 14k originals x 3 x 243; GSM8K 7.5k x 172 | 88M | **about 10 h** |
+| zh_math | 17M | Calc-ape 178k x 87; GSM8K_zh 7.5k x 198 | 18M | **about 15 h** |
+| zh_chat | 46M | 40k rows x 160-2,000 | 9M | no |
+| eq_counsel | 90M | augesc 65k x 676; nart 40k x 912; MentalChat 16k x 468; CPsyCoun 3k x 700 | 35M | no |
+| d_code | 120M | OpenCodeReasoning about 28k problems; MoT code 83k rows, most over the length limit | 35M | no |
+| zh_distill | 190M | 110k x 1,750 | 26M | no |
+| d_science | 220M | OpenScience 79k questions; MoT science about 62k | 35M | no |
+| chat | 255M | 208k x 1,227 | 18M | no |
+| d_math | 1,000M | OpenMathReasoning about 300k problems; OpenR1 94k; DeepMath 103k | 70M | no |
+| d_general | 2,000M | glaive limit; AM-Thinking (row count is the Hub's estimate) | 26M | no |
+| nemo_chat | not counted (gated row counts) | | 53M | unlikely |
+| books | 860M | 61k books x one 14k-token window | 9M | no |
+| math, web, wiki, zh_web, zh_wiki, teach, code | over 1,000M each | | | no |
+
+The run-out times include the faster use of the other sources after one leaves. Expected order: eq_social, eq, logic, math_sft, zh_math. Logic is the large one: it holds a quarter of the mix and lasts about a third of the run at cap 2.
+
+**Scored tokens.** Loss is on the assistant tokens only, and several logic sets answer in a few words: the scored share of a row is about 2-6% for logicNLI, anli, cluttr and abduction_animal, 11-21% for logiQA, alpha_nli and FLD, and about 70% for ProofWriter, the knights puzzles and Krynex.
+
+### 4.12 Honest evaluation (2026-12-31)
+- **Problem:** the held-out loss comes from the training datasets themselves, and it fell suspiciously fast (logic 1.78 to 0.07) because of repeats and near-duplicates that leaked between training and the held-out rows. It can't tell learning from memorising.
+- **Fix:** `train/honest_eval.py` adds tests from datasets that are never trained on: ten loss sets (math, reasoning traces, counselling answers, logic labels, English and Chinese raw text) and multiple-choice quizzes for EQ, logic and math. Training rows that share a 13-word run with any of them, or with the ARC-Challenge or MMLU test, are dropped (about 2.3M hashed n-grams, about 1 ms per 2,000-word row). How to run it: RUNBOOK 8c.
+- **Choices:** `allenai/ZebraLogicBench` hides its answers, so the quiz uses `WildEval/ZebraLogic`, the same puzzles with answers. Quizzes keep at most five options, and EmoBench, Social IQa and Zebra options are shuffled with a fixed seed (EmoBench's answer often sat in the same position).
+- **Limits:** the logic-label loss sets score only a few hundred tokens, so the quizzes are the better logic signal. Zebra puzzles answered without thinking may sit near chance for a 4B model. A shared 13-word run catches copies, not paraphrases or translations (except GSM8K test in Chinese, which is included because `meta-math/GSM8K_zh` ships it inside its train split).
+
+### 4.13 Loops/think decision model (2026-12-31)
+**Result: it does not beat the fixed default (loops 3, think budget 2) yet. Do not switch the server to it.**
+
+- **What it is:** `router/router.py`. `decide(text)` returns `{"loops": 1-4, "think_budget": 0-3}`. Frozen `intfloat/multilingual-e5-small` (MIT) on CPU plus two small MLPs in numpy. Budgets: 0 off, 1 up to 256 tokens, 2 up to 1024, 3 uncapped.
+- **Data:** 18,196 prompts from train splits (math, logic, multiple choice, code, chat, science, creative, casual, Chinese). Rows that `honest_eval.contaminated()` flags were dropped. 10% held out by hash. 18,139 were scored at every loop count. 7,515 have a reference reasoning trace and were scored at every think budget.
+- **Scoring:** released weights, teacher forcing, on one TPU chip. Think budgets were scored at loops 3.
+- **Mean reply NLL by loops 1-4:** 1.204, 1.143, 1.122, 1.111. MCQ accuracy: 0.705, 0.762, 0.780, 0.788.
+- **Loop labels** (fewest loops within 0.02 nats/token of the best): 1: 25%, 2: 33%, 3: 29%, 4: 13%. A perfect chooser would use 83 layer passes per token instead of 100, with lower NLL (by 0.050) and higher MCQ accuracy (0.842 against 0.780).
+
+| tolerance | layer passes per token | NLL over the best | NLL against loops 3 |
+|---|---|---|---|
+| 0 | 104.5 | 0 | -0.055 |
+| 0.01 | 90.7 | 0.0015 | -0.054 |
+| 0.02 (used) | 83.4 | 0.005 | -0.050 |
+| 0.05 | 72.1 | 0.016 | -0.039 |
+| 0.1 | 63.1 | 0.036 | -0.020 |
+
+- **Think labels** (smallest budget that gets 80% of the full trace's drop in final-answer NLL; 0 if the drop is under 0.1 nats): 0: 15%, 1: 53%, 2: 22%, 3: 10%. Final-answer NLL by budget: 1.91, 1.24, 1.19, 1.17. Median reference trace: 267 tokens.
+- **The router cannot predict the loop labels.** Held-out loop accuracy 0.30, majority class 0.31. It never picks 1 loop. Held out (1,787 prompts):
+
+| policy | passes per token | NLL over the best | MCQ accuracy |
+|---|---|---|---|
+| always 2 loops | 76 | 0.080 | 0.762 |
+| always 3 loops | 100 | 0.061 | 0.789 |
+| always 4 loops | 124 | 0.048 | 0.780 |
+| router, default | 100.3 | 0.058 | 0.789 |
+| router, tolerance 0.03 | 82.3 | 0.076 | 0.775 |
+| perfect chooser | 83.8 | 0.005 | 0.839 |
+
+  A regression on the NLL gaps (used) and an ordinal 4-class head were compared; 128 and 256 input tokens were compared before the 1-loop scores existed. None was clearly better than a fixed loop count. The held-out confusion matrix (rows true, columns predicted, loops 1-4): `[0 50 335 68] [0 90 396 68] [0 66 394 69] [0 25 174 52]`.
+- **Think budget, held out** (966 prompts with a trace): accuracy 0.72, majority class 0.59, within one level 0.94. Thinking on or off: precision 0.93, recall 0.97, but 87% of these prompts are labelled "on". With one dataset left out of training, accuracy fell below the majority class on math (0.38 against 0.81) and code (0.03 against 0.78). So it mostly learned which dataset a prompt came from. It also gives budget 1 or 2 to greetings, chat, writing and multiple choice ("Hi! How are you today?" gets 1): multiple choice, casual and writing prompts have no trace, so the head never learned when not to think there. Held out, it chose "off" for 8% of prompts, nearly all logic.
+- **Against the fixed baselines** (held out; minus means the router costs more):
+
+| baseline | loop compute saved | time saved, reference trace lengths | time saved, Dory's thinking lengths |
+|---|---|---|---|
+| loops 3, think 2 (serving default) | 0% | -31% | 24% |
+| loops 2, think 3 | -32% | 35% | 38% |
+| loops 4, think 3 | 19% | 57% | 59% |
+
+  Time uses the decode speeds 156/111/92/74 tokens/s for 1-4 loops. The two time columns disagree because reference traces are short and Dory's own thinking is long. The second column uses thinking lengths measured on GSM8K only, applied to every prompt.
+  Quality against the default: reply NLL 1.112 against 1.114, MCQ accuracy 0.789 both, final-answer NLL after thinking 1.288 against 1.268 (slightly worse).
+- **Real generation disagrees with the think labels.** GSM8K, 90 held-out questions, llama.cpp server with the released model, greedy: thinking off 0.833, on 0.811. Mean tokens 199 off, 1189 on. 12 thinking replies hit the 3000-token cap. 7 were right only with thinking and 9 only without, so there is no measurable difference. With thinking off Dory still writes out its steps; the teacher-forced "no thinking" case had to give the number at once, which favours thinking.
+- **Speed of `decide`:** median 26 ms, p95 39 ms, max 49 ms on 4 CPU threads of the TPU VM (shared, under load).
+- **Not checked:** speed on a Windows PC; loop choices by real generation; thinking by generation outside GSM8K; how many loops the llama.cpp server runs; think labels for prompts without a trace (multiple choice, casual, creative have none).
+- **What might fix it:** labels from real generation and graded answers, not NLL; several samples per prompt; a signal from inside Dory (for example the logit change between loop 1 and loop 2 on the first token) instead of the prompt text alone.
+
 ## 5. Tools and how to rerun
 - **Live profile** (no pause): `python -m jax.collect_profile 9012 6000 --log_dir /tmp/dory/live --no_perfetto_link`. Then run `xp_hlo.py`, `xp_fmt.py` and `xp_timeline.py` on the newest `*.xplane.pb`. Rank 0 serves the profiler on port 9012 (`DORY_PROFILER_PORT`).
 - **Same-step A/B of two runs:** `python /tmp/dory/grp_ab.py`.
@@ -499,3 +613,335 @@ Greedy replies to MMLU prompts:
 - In this repo: `tools/` (the analysis, benchmark and evaluation scripts kept), `train/` (the training code), `scripts/` (VM setup, safe pause/relaunch, benchmark runs, export).
 - Scripts named above but not in `tools/` were one-off probes. Their results are recorded here.
 - The scripts assume they run from `/tmp/dory/` on the VM, with captured activations in `/tmp/dory/layer_act/`.
+
+### 3.6 JAX rewrite: model and parity (2026-12-31)
+- **What:** `jaxtrain/model.py` is the model in pure JAX: same HF tensor names and layouts, fp32 residual stream, bf16 matmul inputs with fp32 accumulation, the tokamax delta-rule kernel with the production settings. `jaxtrain/parity.py` checks it on the TPU. The trainer passes labels already shifted: `token_nll` does no shift.
+- **Same rows as the PyTorch model** (8 rows of 1024 real tokens, per-token log-probs, both on the TPU):
+
+  | loops | mean NLL, PyTorch | mean NLL, JAX | difference | mean abs difference per token | max |
+  |---|---|---|---|---|---|
+  | 1 | 1.89868 | 1.89854 | -0.0001 | 0.018 | 0.29 |
+  | 2 | 1.83415 | 1.83339 | -0.0008 | 0.018 | 0.43 |
+  | 4 | 1.81817 | 1.81822 | +0.0001 | 0.018 | 0.68 |
+
+- **Held-out loss** (released model, the same 160,109 tokens as `tools/val_loss.py`), JAX against the earlier CPU fp32 run: loops 1 2.1025 vs 2.1023, loops 2 2.0491 vs 2.0490, loops 4 2.0270 vs 2.0270. Mix-weighted at loops 2: 1.8696 vs 1.8695. The largest per-source gap at loops 2 is 0.0004. It took 46 s on one chip against 41 minutes on CPU.
+- **Why single tokens differ from PyTorch:** the PyTorch model rounds every matmul output to bf16, the LM head logits too. Against a fp32 head on the PyTorch hidden states the per-token difference falls to 0.012. The JAX model keeps fp32 outputs. The held-out loss says the JAX side matches fp32.
+- **Speed**, one chip, batch 2 × 1024, loops 2 (ms per call after compile):
+
+  | program | ms | tok/s per chip | first call (s) |
+  |---|---|---|---|
+  | forward | 174 | 11.8k | 30 |
+  | forward + loss | 178 | 11.5k | 30 |
+  | forward + backward, output-side group (170M) | 186 | 11.0k | 41 |
+  | forward + backward, input-side group | 480 | 4.3k | 92 |
+  | the same, `remat="full"` | 606 | 3.4k | 64 |
+  | forward + backward, all decoder layers | 546 | 3.8k | 135 |
+  | the same, `remat="full"` | 651 | 3.1k | 81 |
+
+  All layers fit in memory without remat, and remat only makes it slower.
+- **Attention** (q, k, v to output, [2, 1024, 24/8 heads, 128]; error is against a fp32 reference):
+
+  | implementation | fwd ms | fwd+bwd ms | output error |
+  |---|---|---|---|
+  | XLA | 0.45 | 1.29 | 0.16% |
+  | tokamax `dot_product_attention` (default) | 0.30 | 0.52 | 0.49% |
+  | splash | 0.28 | 0.52 | 0.25% |
+
+  Choose with `DORY_JAX_ATTN`. Splash is as fast as tokamax and a little closer to fp32. The parity numbers above used tokamax.
+- **Surprising:** compiling is slow (30-135 s per program). A trainer that builds one program per group and loop count should keep a compilation cache.
+- **Trap met on the way:** the SSH upload helper repeated silent commands and corrupted uploads. It is fixed. All numbers above come from files whose checksums match the repo.
+
+### 3.7 JAX rewrite: trainer (2026-12-31)
+- **What:** `jaxtrain/train.py` continues the training of `train/train_torchtpu.py` in pure JAX. One process drives all chips. Same layer groups, AdamW, warm-up, loop draws, data split over 4 data ranks (one process each) and save format. Start it with `jaxtrain/launch.sh`.
+- **One step program per group and loop count.** `jaxtrain/precompile.py` compiles them ahead and saves them. Only the current and next group stay loaded, because each loaded program holds 80-100 MB of HBM.
+- **4 chips, measured** (`dory` kernel, synthetic rows, 2 rows × 1024 per chip = 8192 tokens per step, 1-4 loops):
+
+| Layer group | step ms | tok/s (loop mix) |
+|---|---|---|
+| 0 (output side) | 71 / 91 / 111 / 132 | 84-88k |
+| 11 | 112 / 174 / 267 / 338 | 39.7k |
+| 22 (input side) | 150 / 238 / 306 / 374 | 32.7k |
+
+- **Whole run, estimated:** about 40k tok/s over all 23 groups (the torch run did 12.8k). Groups 0-4, 11 and 22 were measured; the others are interpolated. It includes the switch cost.
+- **Rotation:** groups 0-4, 40 steps each, gave 65.7k tok/s. Each switch costs 0.6-0.85 s, about 20 ms per step.
+- **Scaling:** 4 chips give 3.8x one chip on group 0 (87.9k against 4 × 23.1k, same steps).
+- **All-reduce:** XLA merges the per-tensor gradient reductions (35 in group 0) into 4-5. It costs about 6-7 ms per step (170M values alone: 5.7 ms).
+- **4 rows per chip is slower per token:** 63.7k tok/s against 84.4k (group 0). Keep 2.
+- **HBM:** XLA's estimate is 11-27 GB per chip. Group 11 with 3-4 loops and group 22 with 2-4 loops use `save-matmuls`, chosen automatically. The device's peak counter showed at most 11.6 GB; it seems not to count temporaries, so trust the estimate.
+- **Compile time on 4 chips:** 4 shallow programs took 2 minutes, 16 took 7.6 minutes, 8 deep ones 7.9 minutes. Tracing runs one program at a time, and that is most of the wait. All 92 programs should take about an hour. Run `precompile.py` before a real run.
+- **Data may be the limit in a real run:** 4 chips need about 40k tok/s on average and 85k on group 0. The data side reached 55k tok/s of tokenising (see below).
+- **Resume** (one chip): with synthetic rows and `DORY_EXACT_RESUME=1`, the next step's loss after stop and resume is identical (11.939572). Without keeping the released tensors it differed by 1e-4: the fp16 save rounds values under 6e-5.
+- **Resume on real v4 data is not bit-exact:** `data_v4` drops the rest of a partly trained row. The torch trainer does the same.
+- **Real v4 data** (one chip): 100 steps ran, rotated groups, saved and stopped. The loss fell on synthetic rows (13.15 to 11.8 in 100 steps). On real data it is too noisy to show a fall in 100 steps, and the `lr=0` control did not finish.
+- **Data faults found on the VM** (fixed in `train/data_v4.py`, so the torch trainer gets them too):
+  - pyarrow 27 cannot parse a JSON row over 999,898 bytes at any block size. `datasets` then loads the whole file: a data process passed 200 GB and was OOM-killed. Long rows are now cut.
+  - AM-Thinking files are 1-15 GB and differ in schema. They are now read line by line.
+  - One data rank needed over 80 GB with all 65 parts open. Reading parquet 200 rows at a time without pre-buffering brings it to 48 GB.
+  - Each data process is capped at 64 GB and 8 threads per library.
+- **Data rate:** 200 steps of the full mix: tokenising reached 55k tok/s, but only 21k was consumed in the second half, because each source first reads 48 blocks ahead. 4 chips will wait for data during that fill. Longer runs are not measured.
+- **Hub rate limit:** opening the streams from 4 processes hits the Hugging Face API limit (HTTP 429). A start took 1.5 to 11 minutes, a restore 8 minutes.
+- **Recommended first step for the next real run:** build the run's token batches once, in one process, into `/workspace/speed/data` (about 880M tokens, 3.5-4 GB, an estimated few hours), then train from those files. No Hub traffic during training, no data stall, and resume becomes bit-exact. Not written yet.
+- **Disk:** `trainer_state.pt` is 6.7 GB and a save needs that much again while it is written. A compiled program is about 105 MB, so all 92 take about 10 GB. A full disk broke one test save (the old save survives).
+
+**Real run (v4, from the released model)**
+- **Run settings:** `--lazy` (compile in the background while training on the groups that are ready), `--eval-at-save`, `--save-minutes 30`, `--train-hours 3.5`, `--export`. Without `precompile.py` run first, a turn whose group is not compiled goes to a compiled one, so early groups get more steps. The log shows `turns per group` at the end.
+- **Eval at each save:** held-out loss per source, ARC and MMLU on the same fixed items, in one `EVAL` line. About 40-60 s on 4 chips.
+- **Guard:** with `--guard-mmlu` and `--guard-mmlu-drop`, two bad evals in a row (MMLU under the step-0 value minus the drop, or held-out loss over step 0) save, copy and exit.
+- **Copy of each save:** `--ckpt-uri` copies every save and the export to a bucket and checks size and crc32c.
+- **Three faults that only showed on the chips:** the quiz prompts must be padded to a multiple of 512; the kernels cannot be split over a mesh, so eval runs on one chip's copy; `safetensors` refuses transposed views, so the export copies them.
+- **`gcloud` from the trainer:** the snap wrapper would not start from the trainer process. Run `gcloud.py` with the system Python instead.
+- **Speed while compiling:** the background compiles hold Python's lock and starve the step loop. The data processes sat waiting on the trainer. The first 16 minutes averaged about 10k tok/s. Run `precompile.py` first when there is time.
+- **Speed with all programs compiled:** about 68k tok/s over 50 steps early in the next run (groups 2-3). Saves took 12 s and an eval 13 s.
+- **Run A (lr 2e-5, 8-step warm-up) lost MMLU and the guard stopped it.** Step 0 to 2620 to 5480 (44.9M tokens): MMLU on 200 items 0.755, 0.705, 0.69; ARC 0.84, 0.82, 0.85; held-out loss 1.888, 1.630, 1.603.
+- **What the MMLU drop was (step 2620, same items on the CPU):** 17 answers went right to wrong and 6 wrong to right. The four letters kept 0.85 of the probability (0.98 before), and the top token was still a letter for 94% of items. The score compares only the four letters, so it is mostly a real change in the preferred answer, with mild format drift.
+- **Run B:** lr 5e-6 (`--lr`) and a 10-step warm-up (`--warmup-steps`), otherwise the same. Both are runtime inputs, so the compiled programs are reused.
+- **Run B lost MMLU too, only more slowly, and the guard stopped it.** Step 0 to 8000 (65.5M tokens) to 16360 (134M tokens): MMLU on 200 items 0.755, 0.705, 0.665; ARC 0.84, 0.80, 0.81; held-out loss 1.888, 1.630, 1.609 (logic 0.51 then 0.45). With all programs compiled it averaged about 36k tok/s over the hour, evals and saves included (torch run: 12.8k).
+- **Conclusion (2026-12-31).** Continued training of the released model on mix v4 trades general knowledge for the mix's sources, and a 4x lower learning rate only slows the trade. The owner chose to stop and keep the released model as the base for RL. Not tried: a KL term to the released model's own predictions (or training on its own answers), which is the usual fix for this kind of forgetting; it costs one extra forward pass of a frozen copy per step (the frozen bf16 copy fits: peak HBM was 11.6 of 32 GB).
+
+### 3.8 Dory-shaped GDP kernel (2026-12-31)
+
+Files: `jaxtrain/gdp_kernel.py`, `jaxtrain/gdp_kernel_test.py`. `jaxtrain/model.py` can use the kernel
+(`DORY_GDP_KERNEL=dory`, off by default). Full-model numbers are at the end of this section.
+
+**Result.** One GDP layer at training shape (T=1024, 3 sub-steps, 2 rows per chip, 8 key heads of 64,
+96 value heads of 32), one v6e chip, ms:
+
+| | fwd | fwd+bwd |
+|---|---|---|
+| tokamax `gated_delta_net` (chunk 128, two_pass_bf16, unpadded) | 2.97 | 7.92 |
+| `gdp_attention`, default config | 1.27 | 3.18 |
+| tokamax, k and v passed as [B,T,-1] | 3.21 | 8.36 |
+| `gdp_attention`, k and v passed as [B,T,-1] | 0.97 | 2.62 |
+
+The number to beat in the task was 3.13 / 8.03. The flat k/v rows are closer to what the model does: it
+makes k and v as flat arrays, so XLA can skip one memory reshape.
+
+**Accuracy** against the fp64 reference on 8 captured activation files (layers 0, 11, 25, 50, two batches
+each) and against an fp32 step-by-step scan on 2 random inputs (one with very strong decay). Range of
+relative L2 errors:
+
+| | output | dq, dk, dv | dg | dbeta |
+|---|---|---|---|---|
+| tokamax | 1.6e-3 to 1.7e-3 | 2.3e-3 to 2.4e-3 | 1.4e-3 to 2.1e-3 | 1.6e-3 to 1.8e-3 |
+| ours | 1.9e-6 to 8.0e-6 | 1.6e-3 to 1.7e-3 | 1.7e-5 to 6.9e-5 | 3.3e-6 to 1.3e-5 |
+
+Largest relative max errors, ours: output 2.1e-5, dq/dk/dv 3.1e-3, dg 4.1e-5, dbeta 1.8e-5. tokamax:
+3.7e-3, 4.7e-3, 2.1e-3, 2.8e-3. The 1.7e-3 on dq/dk/dv is the rounding of the returned gradient to bf16.
+dg is compared on sub-step 0 only.
+
+**Design.**
+- No per-head matrix is built or inverted. The 12 value heads of a key head share one dense state [64 x 384].
+- Tokens go in blocks of 8. The read `X S` and the update `K^T D` are matmuls with shared weights.
+  Decay and beta are per head, and they are plain row operations.
+- g needs no extra state in the backward: g_bar_j = sum over tokens i >= j of (o_i.o_bar_i - sum_s v_is.v_bar_is).
+- The q/k gradient inside a block splits the block in halves. Decay factorises at the split, so nothing is divided.
+- fp32 operands of the matmuls are split into two bf16 halves. q and k are exact in bf16.
+
+**Usage limits.** g must be zero on sub-steps 1 and 2, and its gradient is returned for sub-step 0 only.
+q and k are used at bf16. No initial state, no segments. T must be a multiple of 64. The result is
+[B,T,96,32] (last sub-step only), so a caller must drop its own `out[:, m-1::m]`.
+`last_substep_only=False` goes to tokamax instead.
+
+**Every variant, fwd / fwd+bwd in ms.**
+
+Microbenchmark first: batched bf16 CxC@CxC matmuls cost 20 ns at C=48, 42 ns at 96, 83 ns at 192 and
+433 ns at 384. HIGHEST precision is about 3x slower from C=192. So a kernel that builds and inverts a
+matrix per head cannot go much below 2 ms. We dropped that design.
+
+v1, one token at a time in VPU row ops (accurate, too slow):
+
+| matmul path, key heads per grid step, chunk | fwd | fwd+bwd |
+|---|---|---|
+| VPU, 4 | 3.88 | 12.00 |
+| VPU, 1 | 5.91 | 18.61 |
+| VPU, 8 | 3.68 | 11.11 |
+| MXU bf16 | 4.35 | 10.97 |
+| MXU split bf16 | 4.87 | 13.49 |
+| MXU HIGHEST | 5.98 | 18.90 |
+
+v1 errors: output 2.2e-7 random and 6.9e-7 real, dg 3.6e-7 and 2.8e-6, dbeta 2.4e-7 and 8.8e-7.
+
+v2, block kernels, with layout work and the q/k gradient assembly left in XLA (b = tokens per block x
+blocks per chunk, g = key heads per grid step):
+
+| config | fwd | fwd+bwd |
+|---|---|---|
+| b4x16 g4 split | 2.13 | 10.12 |
+| b16x4 g4 split | 2.22 | 9.67 |
+| b8x8 g4 split | 1.88 | 8.63 |
+| b8x8 g4 bf16 | 1.80 | 8.34 |
+| b8x8 g8 split | 1.82 | 8.51 |
+
+The kernels were fast (0.7 fwd, 1.1 bwd) but XLA around them was not: input layout 1.4 ms, q/k gradient
+assembly 2.5 ms, other backward post-processing about 3 ms. Lesson: move everything per-lane into the kernel.
+
+v3, everything in the kernels, XLA only reshapes and transposes:
+
+| config (main matmul precision, q/k-gradient precision) | fwd | fwd+bwd |
+|---|---|---|
+| b8x8 g4 split,split | 1.35 | 3.58 |
+| b8x8 g8 split,split | 1.27 | 3.40 |
+| b8x8 g16 split,split | 1.25 | 3.37 |
+| b16x4 g4 | 1.36 | 3.57 |
+| b16x4 g8 | 1.33 | 3.49 |
+| b8x16 g8 | 1.27 | 3.41 |
+| b8x4 g8 | 1.32 | 3.41 |
+| b4x16 g4 | 1.59 | 4.34 |
+| b4x16 g8 | 1.40 | 3.94 |
+| b8x8 g4 bf16,bf16 | 1.29 | 3.15 |
+| b8x8 g8 split,bf16 | 1.27 | 3.26 |
+
+v3 final, after three backward cleanups (start d_bar from K.Sbar instead of adding it row by row, expand
+per-token scales once per array, no multiply by one at level 0):
+
+| config | fwd | fwd+bwd | flat k/v fwd | flat k/v fwd+bwd |
+|---|---|---|---|---|
+| b8x8 g4 split,split | 1.34 | 3.36 | 1.04 | 2.81 |
+| b8x8 g8 split,split (default) | 1.27 | 3.18 | 0.97 | 2.62 |
+| b8x8 g16 split,split | 1.24 | 3.13 | 0.94 | 2.57 |
+| b8x8 g8 split,bf16 | 1.27 | 3.00 | 0.97 | 2.45 |
+
+**Rejected: bf16 for all matmuls.** Errors went to 1.2e-3 on the output and 2.4e-2 on dg. That is 10x
+worse than tokamax on dg. bf16 only for the q/k-gradient matmuls (`pbar="bf16"`) is 0.18 ms faster and
+keeps output, dg and dbeta the same; dq/dk go from 1.7e-3 to as much as 2.3e-3. It is not the default.
+
+**Other failures.** A traced index in a slice gives `TracerBoolConversionError`; use `pl.ds(j, 1)`. A
+microbenchmark that needed 140 MB of VMEM did not compile. Two processes on one VM hit
+"libtpu multi-process lockfile" errors until each got `ALLOW_MULTIPLE_LIBTPU_LOAD=1`,
+`TPU_CHIPS_PER_PROCESS_BOUNDS=1,1,1`, `TPU_PROCESS_BOUNDS=1,1,1`, its own `TPU_PROCESS_PORT` and
+`TPU_VISIBLE_DEVICES`.
+
+**What limits it now** (measured before the final cleanups, backward kernel 1.66 ms; see 3.9 for the whole layer): recomputing
+block-start states 0.15 ms, q/k gradient inside blocks 0.35 ms, in-block parts of d_bar 0.2 ms, the rest
+(block matmuls and per-token row ops) about 0.95 ms. Per-token values are single rows, so each VPU op
+uses 1 of 8 sublanes. In XLA, the reshape of v from [.,96,32] to [.,8,384] costs 0.43 ms when v really
+arrives in that shape.
+
+**Not tried yet.** Put 8 key heads in the 8 sublanes so row ops fill the vector (the outer adds then need
+a transposed P). Have the forward save every block's state so the backward does not recompute it (about
+200 MB of HBM traffic).
+
+**Data.** `/tmp/dory/layer_act` was not on the VM, so the activations were captured again from the released
+model into `/workspace/speed/layer_act`. The capture and the fp64 reference ran on the VM's CPU.
+
+**In the model (`jaxtrain/model.py`, 2026-12-31).** `DORY_GDP_KERNEL=dory` uses the kernel; the default
+is still `tokamax`. `gdn_dory` pads T to a multiple of 64 and the caller no longer slices `m-1::m` for
+this path. `gdp_kernel.py` must sit beside `model.py`.
+
+Parity with PyTorch on the same 8 rows (mean NLL difference, target below 0.003):
+
+| loops | dory | tokamax (earlier run) |
+|---|---|---|
+| 1 | -0.00009 | -0.00014 |
+| 2 | -0.00092 | -0.00076 |
+| 4 | -0.00010 | +0.00005 |
+
+Full model, batch 2 x 1024, loops 2, one chip, ms:
+
+| | tokamax | dory |
+|---|---|---|
+| forward | 173 | 85 |
+| forward + loss | 178 | 89 |
+| fwd+bwd, output-side layer group | 185 | 105 |
+| fwd+bwd, input-side layer group | 479 | 248 |
+| the same with remat | 606 | 317 |
+| fwd+bwd, all layers | 546 | 345 |
+| the same with remat | 650 | 373 |
+
+**Every GDP call inside the model** (loops 2, 34 calls, the model's own inputs and output gradients),
+relative L2 error against an exact fp32 step-by-step rule, median / max:
+
+| | dory | tokamax |
+|---|---|---|
+| output (max only) | 1.5e-5 | 1.7e-3 |
+| dq | 1.7e-3 / 1.8e-3 | 2.5e-3 / 3.0e-3 |
+| dk | 1.7e-3 / 1.7e-3 | 2.2e-3 / 3.2e-3 |
+| dv | 1.2e-4 / 2.1e-4 | 2.7e-3 / 2.9e-3 |
+| dg | 1.4e-5 / 5.2e-5 | 1.2e-3 / 2.2e-3 |
+| dbeta | 6.9e-6 / 1.2e-5 | 1.5e-3 / 2.7e-3 |
+
+**Full-model gradients** (all 755 tensors, whole-vector relative difference from the exact rule):
+tokamax 2.4e-2, dory 1.7e-2. These are large for both, because the model amplifies any tiny change:
+scaling the exact rule's output by 1.000002 already moves the gradients by 2.0e-2. Do not judge a kernel
+by full-model gradient differences. Loss: exact 1.082907, tokamax +4.2e-4, dory +1.1e-4.
+
+**Trap met.** A reference written in XLA as `x.astype(bf16).astype(fp32)` can lose the rounding: XLA may
+remove the round trip. The first full-model comparison used such a reference, compared the kernels with
+unrounded q, k, v, and seemed to show dory 1.2x to 1.4x further from exact than tokamax. That was wrong.
+Use `jax.lax.reduce_precision(x, 8, 7)` in references. The numbers above do.
+
+### 3.9 The rest of the GDP layer (2026-12-31)
+
+With the kernel of 3.8 in the model, more of the layer's time was outside the kernels than inside.
+All numbers: layer 14 with loop conditioning, real weights, 2 rows x 1024 tokens, one v6e chip,
+`DORY_GDP_KERNEL=dory`.
+
+**Profile before** (XLA op time, ms):
+
+| forward (2.10 measured) | | fwd+bwd, input gradient (5.40 measured) | |
+|---|---|---|---|
+| `gdp_fwd` kernel | 0.52 | `gdp_bwd` kernel | 1.28 |
+| conv + SiLU fusion, f32 [2,1024,11264] | 0.31 | `gdp_fwd` kernel | 0.52 |
+| v_proj matmul | 0.15 | conv jvp fusion | 0.38 |
+| concat + causal pad | 0.12 | output cotangent add/pad fusion | 0.35 |
+| post-GDP copy and reshape of [..,8,12,32] | 0.20 | two conv transpose fusions | 0.50 |
+| split of the conv output | 0.05 | post-GDP copy and reshape | 0.21 |
+
+**What changed.**
+- `gdp_kernel.conv_silu`: the depthwise causal conv and SiLU as a Pallas kernel with its own backward.
+  Each projection goes through it alone, so the concat, pad and split are gone. The output is exact
+  (difference 0 on the forward, 1e-7 to 4e-7 on the gradients, against the XLA formulation). On
+  [2,1024,9216] it takes 0.10 ms instead of 0.25 ms forward and 0.18 ms instead of 1.08 ms fwd+bwd.
+- `gdp_kernel.conv_values`: the same conv for v, written straight into the layout the GDP kernels read
+  ([B*Hk, 3, T, 384]). v is now never transposed, forward or backward.
+- The backward kernel carries the suffix sum for g, so XLA no longer runs a `reduce-window` over it.
+- The post-GDP transpose moves (value head, lane) together. XLA then picks a fast layout.
+- `model.py` pads T to a multiple of 64 once, before the convs.
+
+**The layer, before and after** (two runs each, back to back, same chip), ms:
+
+| | fwd | fwd+bwd, input gradient | fwd+bwd, all gradients |
+|---|---|---|---|
+| tokamax | 4.19 | 11.72 | 12.49 |
+| 3.8 integration | 2.16 | 5.38 | 6.23 |
+| this section | 1.47 | 4.12 | 4.62 |
+
+**Full model**, batch 2 x 1024, loops 2, one chip, ms (`parity.py speed`):
+
+| | tokamax | 3.8 | 3.9 | 3.9 against tokamax |
+|---|---|---|---|---|
+| forward | 173 | 85 | 62.6 | 2.8x |
+| forward + loss | 178 | 89 | 66.4 | 2.7x |
+| fwd+bwd, output-side layer group | 185 | 105 | 80.8 | 2.3x |
+| fwd+bwd, input-side layer group | 479 | 248 | 198 | 2.4x |
+| the same with remat | 606 | 317 | 248 | 2.4x |
+| fwd+bwd, all layers | 546 | 345 | 263 | 2.1x |
+| the same with remat | 650 | 373 | 295 | 2.2x |
+
+**Accuracy.**
+- `parity.py jax`, NLL difference from PyTorch: -0.00009 (loops 1), -0.00092 (loops 2), -0.00005 (loops 4).
+- One full layer against the same layer with the exact fp32 delta rule, T=1024 (T=480, which needs
+  padding, gives the same picture):
+
+| relative error | output | input gradient | parameter gradients, median | max | conv1d.weight |
+|---|---|---|---|---|---|
+| tokamax | 2.4e-3 | 4.1e-3 | 4.2e-3 | 5.0e-3 | 5.0e-3 |
+| dory | 1.1e-4 | 2.6e-3 | 2.3e-3 | 3.5e-3 | 1.7e-3 |
+
+- `gdp_kernel_test.py` gives the same errors as in 3.8.
+- Full-model gradient (all layers, loops 2, 755 tensors) against the exact rule, whole-vector relative
+  error: tokamax 2.4e-2, dory 1.7e-2. A control that only scales the exact output by 1 + 2e-6 gives
+  2.0e-2, so dory is at the noise floor of this measurement.
+
+**What is left** (forward, 1.44 ms): the GDP kernel 0.54, the v_proj matmul 0.15 (real MXU work, it
+writes 9216 f32 values per token), `conv_values` 0.09, and about 0.5 of small fusions and copies, none
+above 0.06. In the backward the GDP kernel (1.3 ms) is the largest item by far.
+
+**Not done.**
+- 8 key heads in the 8 sublanes. It needs P and the state reads transposed in both kernels. The large
+  outer adds already fill the vector registers; only the single-row ops would gain.
+- Saving block states in the forward. In f32 it is 200 MB of HBM writes and reads for a step that costs
+  0.15 ms to recompute. In bf16 it would add error to the state.
+- `pbar="bf16"` (0.18 ms) stays off: dq and dk would be no better than tokamax.
+- Folding the v_proj matmul into `conv_values`. It would save at most the write and read of one array and
+  needs the weight gradient of the projection inside the kernel.

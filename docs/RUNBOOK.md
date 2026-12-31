@@ -118,6 +118,48 @@ TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu taskset -c 150-179 nice -n 19 \
 ```
 The released model scores ~0.87 (ARC-Challenge) and ~0.74 (MMLU). Stop and investigate if the trained weights fall well below.
 
+## 5b. DORY_MIX=v4
+v3's chat format with a new table and no repeats. The data code is `train/data_v4.py`; the table, the reasons and the run-out estimates are in [RESEARCH.md](RESEARCH.md) 4.11.
+
+**Before the first launch:**
+- `train/data_v4.py`, `train/chatfmt.py` and `train/honest_eval.py` must be in `/workspace/code` (`cp train/*.py /workspace/code/`).
+- A Hugging Face token with access to `nvidia/Nemotron-Post-Training-Dataset-v2`, as for v3 (`DORY_DROP=nemo_chat` runs without it).
+- Build the test-set cache once: `~/venv312/bin/python /workspace/code/honest_eval.py`. Without it the trainer builds it at start, on all four ranks at once.
+- On any PC, without torch: `python tools/data_v4_selftest.py` (no network) and `python tools/data_v4_check.py --tok <tokenizer folder>` (streams a few rows of every dataset).
+
+**Launch:**
+```bash
+DORY_MIX=v4 bash scripts/launch.sh
+```
+- `DORY_FRESH_DATA`, which `launch.sh` sets, has no effect on v4. `DORY_DROP` works. `DORY_V4_RESERVE` (48) is the number of blocks each source reads ahead on each chip.
+- At start the log shows the table (source, share, format, parts), `v4: N data parts opened in Ns` and, on a resume, `v4: data position restored in Ns`.
+- **Opening takes minutes.** All parts are opened in parallel before the first step. The slowest is `opencsg/Fineweb-Edu-Chinese-V2.1` (about 29,000 files): 8 minutes on a home PC, not yet timed on the VM.
+
+**What the data does:**
+- No row is used twice. A part that runs out is dropped from its source; a source that runs out leaves the mix on every chip and the other shares are rescaled. The log says so (`v4: step N: used up and removed from the mix: ...`, and a record `{"data_removed": [...], "step": N}` in `train_log.jsonl`).
+- 1% of the groups (question, theory or problem) are never trained on. The trainer's closing evaluation and `DORY_MIX=v4 python tools/val_loss.py ...` are built from those rows only. They are different rows from v3's held-out heads, so don't compare v4 losses with v3 losses.
+
+**The data log.** Every save adds `{"data": {source: counts}, "step": N}` to `train_log.jsonl`. Counts are totals over the four chips since the data started:
+
+| count | meaning |
+|---|---|
+| `read` | stream position: rows pulled from the source's datasets (the furthest chip, summed over parts) |
+| `kept` | rows that passed every filter (each chip holds up to about 48 blocks of them per source, read ahead and not yet trained) |
+| `capped` | dropped because their group already had `cap` rows |
+| `heldout` | dropped because their group is held out |
+| `dup` | exact duplicates |
+| `empty` | the mapper had nothing to use (a missing answer, a trace cut off inside `<think>`) |
+| `long` | over 30,000 characters in a chat source: surely over the token limit |
+| `contaminated` | shares a long n-gram with a test set |
+| `unrendered` | over 6,144 tokens, or nothing to train on after the chat template |
+
+**Resume.**
+- Saves are made at a stop check (every 20 steps), so the weights and the data position in `trainer_state.pt` (`data_state`) match. `stop_at_save.sh` works as before.
+- On a restart each chip replays its row selection up to the saved position: it downloads and maps those rows again, without tokenising. The later in a run, the longer this takes; it has not been timed on the TPU VM. Training then continues at the next unused row (the rest of a half-used row is skipped).
+- A save without `data_state` (v1-v3) starts the data from row 0. So does a change of parts (another `DORY_DROP`, an edited table) or of the number of chips, and rows already trained on are then used again.
+- A dataset that changes on the Hub between launches gives a warning (`resume is not exact`).
+- A dropped connection reopens that part at the same row. After 20 failures in a row (about 30 minutes) the part is given up with a `GIVING UP` line and the run goes on without it.
+
 ## 6. Watch for trouble
 - **`loss became non-finite; stopping before saving bad weights`**: the trainer stopped itself, and the last save is still good. Relaunch with the fp32 fallback kernel setting.
 - **HTTP 429 / `CAPACITY` errors from datasets** at startup: these retry by themselves.
@@ -201,6 +243,34 @@ DORY_DISTILL=1 nohup bash scripts/launch.sh --hours 3 > /workspace/torch_train.l
 - Settings: `DORY_DISTILL_W` (0.5), `DORY_DISTILL_T` (1.0), `DORY_DISTILL_TEACHER_LOOPS` (4), `DORY_DISTILL_STUDENT` (`1:0.35,2:0.35,3:0.15,4:0.15`).
 - Expected cost: 1.2-1.4x a normal step per token (our two estimates differ), and ~2 GB more HBM (~15-17 GB of 32) for the teacher's and student's log-probabilities kept per chunk. If HBM is tight, compute the KL in 128-token chunks. Not yet run on a TPU: bench it first (with and without `DORY_DISTILL=1`, `DORY_BENCH_STEPS=20 DORY_BENCH_LOOPS=2`) and check that the first `kl` values are finite and not huge.
 4. Measure after, the same way. Keep the result if 1 and 2 loops improve and 4 loops holds. Then redo the long-range blend and recall check (§8).
+
+## 8c. Honest tests (datasets training never reads)
+The trainer's held-out loss comes from the datasets it trains on, so repeats and near-duplicates can make it fall while the model learns little. `train/honest_eval.py` holds tests from datasets that are never in the training mix.
+
+| what | sets | what it measures |
+|---|---|---|
+| honest loss | `gsm8k_test`, `math500` | worked math solutions |
+| | `s1k_traces` | long reasoning traces (30 problems with correct answers) |
+| | `counsel_chat` | therapists' answers to real questions |
+| | `prontoqa`, `folio_val` | the logic label only (very few scored tokens, so noisy) |
+| | `wikitext_test`, `pg19_test`, `c4_val`, `skypile_zh` | plain text: Wikipedia, old books, web, Chinese web |
+| EQ quizzes | `emobench_eu`, `emobench_ea`, `siqa` | what someone feels, what to do or say (EmoBench is half Chinese) |
+| logic quizzes | `zebra_mc`, `prontoqa_mc`, `folio_mc`, five BIG-Bench Hard tasks | deduction |
+| math quiz | `aqua_test` | algebra word problems |
+
+`gsm8k_test` problems are new, but training includes GSM8K's training split, so it is the closest of these to the training data.
+
+```bash
+python train/honest_eval.py    # once before training: builds the decontamination set, prints its counts
+TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu taskset -c 150-179 nice -n 19 ~/venv312/bin/python tools/skills_quiz.py \
+  base /workspace/out/last_good_state.pt --loops 2                      # quizzes, 200 items per set
+TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu taskset -c 90-119 nice -n 19 ~/venv312/bin/python tools/val_loss.py \
+  base /workspace/out/last_good_state.pt --honest --loops 2             # honest loss, under "honest" in the JSON
+```
+- `--dry` on either tool builds the sets and prints counts without loading a model. `tools/honest_check.py --tok <tokenizer folder>` shows an example of each set and tests the decontamination.
+- **Decontamination:** the training data pipeline calls `contaminated(text)` on every row. A row that shares 13 words in a row (Chinese: 20 characters) with any test item above, with the Chinese translations of the GSM8K test, or with an ARC-Challenge or MMLU test question, is dropped. Test texts shorter than that can't be caught. `meta-math/GSM8K_zh` carries those translations inside its `train` split: the data pipeline should also keep only rows whose `split` column is `train`. The set is cached in `$DORY_DECONTAM_CACHE` (default `/workspace/out/decontam_ngrams.bin`).
+- **What counts as real improvement:** honest loss down and skill accuracy up, while ARC-Challenge and MMLU hold. A fall in the mix's held-out loss alone doesn't count.
+- **Noise:** with 200 items, one accuracy has a standard error of about 0.035, so treat small differences as nothing and look at the group means. `chance` in the table is what guessing would score.
 
 ## 9. Delete the VM (stops the bill)
 ```bash

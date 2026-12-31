@@ -6,6 +6,9 @@ Data format (DORY_MIX):
   v3       dialogue and question/answer sources go through the tokenizer's chat template, loss on
            the assistant tokens only; reasoning traces become the template's thinking part. Raw text
            sources (web, wiki, books, code, ...) stay plain text with loss on every token.
+  v4       (2026-12-31) v3's format with a new table and no repeats: data_v4.py holds the data code
+           (held-out split and rank split by group, caps, decontamination, exact resume). A source
+           that runs out leaves the mix; docs/RUNBOOK.md "DORY_MIX=v4".
 
 Benchmark and tuning switches (all off by default; added 2026-12-30, see docs/RESEARCH.md 3.3c):
   DORY_BENCH_STEPS=N   stop after N steps and never save (scripts/bench_run.sh); records carry "wall"
@@ -74,12 +77,17 @@ if os.environ.get("DORY_MIX") == "v2":
     MIX = MIX_V2
 if os.environ.get("DORY_MIX") == "v3":
     MIX = MIX_V3
+# v4: the table, the chat sources and all data handling come from data_v4.py
+V4 = os.environ.get("DORY_MIX") == "v4"
+if V4:
+    import data_v4
+    MIX, CHAT_SOURCES = data_v4.SHARES, data_v4.CHAT_SOURCES
 # DORY_DROP=a,b: leave these sources out and rescale the others (same on every rank).
 _DROP = {x for x in os.environ.get("DORY_DROP", "").split(",") if x}
 if _DROP:
     MIX = [(n, s) for n, s in MIX if n not in _DROP]
     MIX = [(n, s / sum(x for _, x in MIX)) for n, s in MIX]
-CHAT_FORMAT = os.environ.get("DORY_MIX") == "v3"
+CHAT_FORMAT = os.environ.get("DORY_MIX") in ("v3", "v4")
 GATED_SOURCES = {"nemo_chat"}  # need the owner's acceptance on Hugging Face and HF_TOKEN
 assert abs(sum(s for _, s in MIX) - 1) < 1e-9, sum(s for _, s in MIX)
 # DORY_FRESH_DATA=1: each relaunch starts every source at a random shard (and a random
@@ -276,85 +284,8 @@ NEW_SOURCES = {
 # Each chat mapper returns {"text": json of {"messages": [...], "think": bool}}; render_chat()
 # applies the tokenizer's chat template and masks everything but the assistant replies.
 
-def split_think(text):
-    """'<think>trace</think>answer' -> (trace, answer). No tags -> ('', text)."""
-    text = (text or "").strip()
-    if "</think>" in text:
-        head, tail = text.split("</think>", 1)
-        return head.replace("<think>", "").strip(), tail.strip()
-    return "", text
-
-
-def _conv(messages, think=False):
-    return {"text": json.dumps({"messages": messages, "think": think}, ensure_ascii=False)}
-
-
-def qa_chat(question, answer, reasoning=None):
-    """One user question and one assistant answer; a <think> trace in the answer becomes the
-    template's reasoning part. Empty text (skipped) if either side is missing."""
-    question = (question or "").strip()
-    if reasoning is None:
-        reasoning, answer = split_think(answer)
-    answer = (answer or "").strip()
-    if not question or not answer:
-        return {"text": ""}
-    msg = {"role": "assistant", "content": answer}
-    if reasoning:
-        msg["reasoning_content"] = reasoning.strip()
-    return _conv([{"role": "user", "content": question}, msg], think=bool(reasoning))
-
-
-def turns_chat(turns, first_context=""):
-    """[(role, text), ...] -> alternating user/assistant messages (same-role runs merged)."""
-    msgs = []
-    for role, said in turns:
-        said = (said or "").strip()
-        if not said or role not in ("user", "assistant"):
-            continue
-        if msgs and msgs[-1]["role"] == role:
-            msgs[-1]["content"] += "\n\n" + said
-        else:
-            msgs.append({"role": role, "content": said})
-    while msgs and msgs[0]["role"] != "user":
-        msgs.pop(0)
-    if first_context and msgs:
-        msgs[0]["content"] = f"{first_context}\n\n{msgs[0]['content']}"
-    if not any(m["role"] == "assistant" for m in msgs):
-        return {"text": ""}
-    return _conv(msgs)
-
-
-_THINK_SWITCHES = ("detailed thinking on", "detailed thinking off", "/think", "/no_think", "")
-
-
-def messages_chat(row):
-    """Rows with a `messages` list (ultrachat, Nemotron post-training data). A system message that
-    only switches thinking on/off is dropped: the template's enable_thinking does that."""
-    msgs, think = [], False
-    reasoning_field = (row.get("reasoning") or "").strip()
-    for m in row.get("messages") or []:
-        role, content = m.get("role"), m.get("content") or ""
-        if role == "system":
-            if content.strip().lower() in _THINK_SWITCHES:
-                continue
-            msgs.append({"role": "system", "content": content.strip()})
-        elif role == "assistant":
-            trace, answer = split_think(content)
-            msg = {"role": "assistant", "content": answer}
-            if trace:
-                msg["reasoning_content"] = trace
-                think = True
-            msgs.append(msg)
-        elif role == "user":
-            msgs.append({"role": "user", "content": content.strip()})
-    # Nemotron rows mark reasoning with "on"/"off"; a longer value would be the trace itself
-    if reasoning_field.lower() not in ("on", "off", "") and msgs and msgs[-1]["role"] == "assistant" \
-            and "reasoning_content" not in msgs[-1]:
-        msgs[-1]["reasoning_content"] = reasoning_field
-        think = True
-    if not any(m["role"] == "assistant" and m["content"] for m in msgs):
-        return {"text": ""}
-    return _conv(msgs, think)
+from chatfmt import (_THINK_SWITCHES, _conv, messages_chat, qa_chat, render_chat,  # noqa: E402,F401
+                     row_key, split_think, turns_chat)
 
 
 def esconv_chat(row):
@@ -459,36 +390,6 @@ def chat_stream(name):
               lambda r: qa_chat(r.get("context"), r.get("response"), reasoning="")),
         ])
     raise ValueError(f"no chat stream for {name}")
-
-
-def render_chat(text, tok):
-    """Chat template over the messages; mask = 1 on each assistant reply (its end-of-turn token
-    included), 0 on the system/user turns and template scaffolding. A turn whose rendering is not
-    a prefix of the full conversation (e.g. earlier thinking that the template drops) is masked."""
-    if not text:
-        return None
-    d = json.loads(text)
-    msgs, kw = d["messages"], {"tokenize": False, "enable_thinking": bool(d.get("think"))}
-    full = tok.apply_chat_template(msgs, **kw)
-    spans = []
-    for k, msg in enumerate(msgs):
-        if msg["role"] != "assistant" or k == 0:
-            continue
-        before = tok.apply_chat_template(msgs[:k], add_generation_prompt=True, **kw)
-        upto = tok.apply_chat_template(msgs[:k + 1], **kw)
-        if full.startswith(upto) and upto.startswith(before) and len(upto) > len(before):
-            spans.append((len(before), len(upto)))
-    if not spans:
-        return None
-    enc = tok(full, add_special_tokens=False, return_offsets_mapping=True)
-    mask = [int(any(a <= start < b for a, b in spans)) for start, _ in enc["offset_mapping"]]
-    if not any(mask):
-        return None
-    return enc["input_ids"] + [tok.eos_token_id], mask + [0]
-
-
-def row_key(row):
-    return hashlib.md5(repr(sorted((k, str(v)[:300]) for k, v in row.items())).encode()).hexdigest()
 
 
 def heldout_keys(name, n):
@@ -669,6 +570,8 @@ class Blocks:
 
 def heldout_blocks(tok, length, per_source):
     """Fixed blocks from the head of each stream; training skips these rows."""
+    if V4:  # v4: held-out groups instead of the head of the stream
+        return data_v4.heldout_blocks(tok, length, per_source, names=[n for n, _ in MIX])
     out = {}
     for name, _ in MIX:
         buffer, mbuf, blocks = [], [], []
@@ -836,6 +739,7 @@ def main():
         note(rank, f"checkpointing off for output layers {n_out_start}+")
 
     step, tokens_done = 0, 0
+    saved_data = None  # v4: rows read per part and rank, from the save
     found = sorted(glob.glob(f"{args.resume_dir}/**/trainer_state.pt", recursive=True)
                    + glob.glob(f"{args.out}/trainer_state.pt"), key=os.path.getmtime)
     if found:
@@ -843,6 +747,7 @@ def main():
         for n, p in model.model.layers.named_parameters():
             p.data.copy_(state["weights"][f"model.layers.{n}"])
         step, tokens_done = state["step"], state["tokens"]
+        saved_data = state.get("data_state")
         del state
         note(rank, f"resumed from {found[-1]} at step {step} ({tokens_done / 1e6:.1f}M tokens)")
     else:
@@ -870,14 +775,34 @@ def main():
     for name, _ in MIX:  # fail now, not hang: Blocks retries a broken stream forever
         if name in GATED_SOURCES:
             try:
-                next(iter(stream(name)))
+                data_v4.check_gated(name) if V4 else next(iter(stream(name)))
             except Exception as error:
                 raise SystemExit(f"cannot open source {name} ({error!r:.300}). Accept the dataset's terms "
                                  f"on huggingface.co and set HF_TOKEN, or relaunch with DORY_DROP={name}")
-    sources = {name: Blocks(name, tok, args.seq, rank, world, skip=500, seed=1000 + step)
-               for name, _ in MIX}
+    if V4:
+        sources = {name: data_v4.Blocks(name, tok, args.seq, rank, world) for name, _ in MIX}
+        data_names = data_v4.part_names(sources)
+        data_v4.contaminated_fn()("warm up")  # load the test-set n-grams before the first step
+        t0 = time.time()
+        data_v4.warm(sources)
+        note(rank, f"v4: {len(data_names)} data parts opened in {time.time() - t0:.0f}s")
+        if saved_data is None:
+            if found:
+                note(rank, "v4: the save has no data_state (not a v4 save): data starts from row 0")
+        elif list(saved_data["parts"]) != data_names or len(saved_data["vectors"]) != world:
+            note(rank, "v4: the saved data_state is for other parts or another chip count: "
+                       "data starts from row 0")
+        else:
+            t0 = time.time()
+            data_v4.restore(sources, data_names, saved_data["vectors"][rank].tolist())
+            note(rank, f"v4: data position restored in {time.time() - t0:.0f}s")
+    else:
+        sources = {name: Blocks(name, tok, args.seq, rank, world, skip=500, seed=1000 + step)
+                   for name, _ in MIX}
     note(rank, f"data mix {os.environ.get('DORY_MIX', 'v1')}: " + ", ".join(f"{n} {s:.3f}" for n, s in MIX)
          + (" (chat-format sources: assistant tokens only)" if CHAT_FORMAT else ""))
+    if V4:
+        note(rank, "v4 table (source, share, format, parts):\n" + "\n".join(data_v4.describe(MIX)))
     names, shares = zip(*MIX)
     if DISTILL:
         note(rank, f"loop self-distillation: teacher {DISTILL_TEACHER_LOOPS} loops (no_grad), student "
@@ -892,12 +817,44 @@ def main():
 
     log({"eval": "before", "step": step, **before})
 
+    data_vectors = None  # v4: every rank's data counters, as of the last sync
+
     def save():
         if rank != 0 or BENCH_STEPS:
             return
         tmp = f"{args.out}/trainer_state.tmp"
-        torch.save({"weights": layer_weights(model), "step": step, "tokens": tokens_done}, tmp)
+        state = {"weights": layer_weights(model), "step": step, "tokens": tokens_done}
+        if data_vectors is not None:  # v4
+            state["data_state"] = {"parts": data_names, "vectors": data_vectors}
+            log({"data": data_v4.summarise(data_names, data_vectors.tolist()), "step": step})
+        torch.save(state, tmp)
         os.replace(tmp, f"{args.out}/trainer_state.pt")
+
+    def sync_data():
+        """v4, at the stop check: drop sources that ran out on any chip (on every chip alike) and
+        collect each chip's data position for the next save."""
+        nonlocal names, shares, data_vectors
+        vector = data_v4.data_vector(sources)
+        flags = [float(n in names and sources[n].check_exhausted()) for n in sources]
+        # one float tensor for both: each count as two 16-bit halves, which fp32 holds exactly
+        packed = torch.zeros(len(flags) + world * 2 * len(vector))
+        packed[:len(flags)] = torch.tensor(flags)
+        mine = len(flags) + rank * 2 * len(vector)
+        packed[mine:mine + 2 * len(vector)] = torch.tensor([v >> 16 for v in vector]
+                                                           + [v & 65535 for v in vector])
+        packed = packed.to(device)
+        dist.all_reduce(packed)
+        packed = packed.cpu()
+        halves = packed[len(flags):].long().reshape(world, 2, len(vector))
+        data_vectors = halves[:, 0] * 65536 + halves[:, 1]
+        gone = [n for n, f in zip(sources, packed[:len(flags)].tolist()) if f > 0]
+        if gone:
+            left = [(n, s) for n, s in zip(names, shares) if n not in gone]
+            total = sum(s for _, s in left)
+            names = tuple(n for n, _ in left)
+            shares = tuple(s / total for _, s in left)
+            note(rank, f"v4: step {step}: used up and removed from the mix: {', '.join(gone)}")
+            log({"data_removed": gone, "step": step})
 
     # leave room for the closing evaluation, export and Kaggle's own saving
     deadline = start + args.hours * 3600 - min(1.5 * eval_seconds + 420, args.hours * 1800)
@@ -906,6 +863,7 @@ def main():
     running = torch.zeros((), device=device)
     running_kl = torch.zeros((), device=device)
     count, run_tokens = 0, 0
+    first_sync = True  # v4: also sync before the first step, whatever the step number
     model.train()
     stop = torch.zeros(1, device=device)
     bench_first = step
@@ -919,6 +877,16 @@ def main():
         gc.disable()
         note(rank, f"automatic GC off; collecting every {GC_EVERY} steps")
     while True:
+        if V4 and (step % 20 == 0 or first_sync):
+            first_sync = False
+            sync_data()
+            if not names:
+                note(rank, "v4: every source is used up")
+                break
+            # v4 saves here, not after the step, so weights and data position belong together
+            if step % 20 == 0 and run_tokens > 0 and time.time() - last_save > 1800:
+                save()
+                last_save = time.time()
         if step % 20 == 0:
             stop[0] = float(time.time() > deadline)
             dist.all_reduce(stop)
@@ -1050,7 +1018,7 @@ def main():
         if BENCH_STEPS and step - bench_first >= BENCH_STEPS:
             note(rank, "BENCH_DONE")
             os._exit(0)
-        if time.time() - last_save > 1800:
+        if not V4 and time.time() - last_save > 1800:  # v4 saves at the sync above
             save()
             last_save = time.time()
 

@@ -22,6 +22,13 @@ Continued pretraining of **Dory 2.0 4B** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4
 - The next gains are inside the kernel: value-head padding and layout copies (docs/RESEARCH.md 3.3c).
 - **Unpadded GDN kernels** (a small tokamax patch, on by default in `scripts/launch.sh`): tested on TPU on 2026-12-30, bit-identical loss, +27% median tok/s at the same settings (docs/RUNBOOK.md "Unpadded GDN kernels").
 
+## 2026-12-31: pure-JAX rewrite, about 3x faster
+- **`jaxtrain/`** is a JAX twin of the trainer: same model, data, group rotation and save format, plus a Pallas kernel written for Dory's head shape (`gdp_kernel.py`, `DORY_GDP_KERNEL=dory`).
+- **Accuracy:** loss matches PyTorch within 0.001 nats at loops 1, 2 and 4; the kernel's errors are 10-100x smaller than tokamax's (docs/RESEARCH.md 3.6, 3.8, 3.9).
+- **Speed, 4 chips, same 8192 tokens per step:** 84-88k tok/s on the output-side groups, 33-40k on the deepest, **about 40k averaged over the rotation**, 36k measured over an hour of real training with evals and saves (torch: 12.8k). Commands: docs/RESEARCH.md 3.7.
+- **Two v4 runs from the released model both lost MMLU** (200 items): 0.755 to 0.69 at 45M tokens (lr 2e-5) and to 0.665 at 134M tokens (lr 5e-6), while held-out loss on the mix fell from 1.888 to about 1.61. The guard stopped both. Plain continued training on this mix trades general knowledge for the mix; the untried fix is a KL term to the released model (docs/RESEARCH.md 3.7).
+- **`router/`**: a small model that picks loops (1-4) and a thinking budget from the prompt text. It did not beat a fixed default; on 90 GSM8K problems the released model scored 0.833 with thinking off and 0.811 with it on (docs/RESEARCH.md 4.13).
+
 ## What the 2026-12-30 run produced: read before training again
 | test (CPU, exact delta rule) | released model | after 50M tokens (Kaggle) | after 529M tokens (TPU) |
 |---|---|---|---|
@@ -38,6 +45,9 @@ train/    train_torchtpu.py   trainer: streaming data mix, layer-group rotation,
           dory2_torchtpu.py   Dory 2.0 model in PyTorch (follows llama.cpp's dory2 implementation)
           gdn_grouped.py      tokamax gated_delta_net as a TorchTPU op (env: DORY_GDN_*)
           torchtpu_run.sh     torchrun launcher for the 4 chips
+jaxtrain/ model.py (pure-JAX Dory), gdp_kernel.py (Dory-shaped Pallas kernel), parity.py,
+          train.py / step.py / feed.py / precompile.py, launch.sh (4-chip JAX training)
+router/   loops/think router: prompt set, teacher-forced scoring, labels, training, router.py
 scripts/  create_tpu_vm.sh, bootstrap_vm.sh, launch.sh, stop_at_save.sh, merge_state.py,
           export.sh (bucket write test, stop at save, merge, upload, checksum check),
           pause_cfg.sh (benchmark, switch and fall back safely),

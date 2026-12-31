@@ -1,0 +1,4 @@
+# weights are small and belong to the code; data and downloads do not
+!router_weights.npz
+data/
+raw/
