@@ -20,10 +20,10 @@ Run to the end, blend only the long-range weights (`tools/blend_longctx.py`), pi
 The owner's idea: the model at 4 loops teaches itself at 1-2 loops. It needs no generation, so our trainer can do it.
 - **Status (2026-12-31):** built into the trainer behind `DORY_DISTILL=1` (RUNBOOK §8b); not yet run on a TPU. The owner asked for it to be built while the main run continues.
 - **Teacher:** the live weights at 4 loops under `no_grad`. A frozen copy is ruled out: it would add 8 GB of HBM (13 → 21 of 32) and go stale.
-- **Student:** the same weights at 1, 2 or 3 loops (40/40/20%).
+- **Student:** the same weights at 1, 2 or 3 loops (35/35/15%). The other 15% are plain 4-loop CE steps, so the teacher's own path keeps training (DeepSeek's review).
 - **Loss:** `CE + 0.5 · T² · KL(teacher ‖ student)` on the scored tokens (assistant tokens in chat sources), T = 1 by default, computed per 256-token lm_head chunk so no full-vocab tensor is held.
 - **Data:** 50-100M tokens of the v3 chat sources.
-- **Cost (estimate by layer passes, not measured):** the teacher is a 4-loop forward without backward (~124 layer passes). The student averages 1.8 loops with recompute and backward (~284). A normal step averages 2.5 loops (~352), so a distill step costs ~1.2x per token: ~10k tok/s, and 50-100M tokens in ~1.5-3 h, ~20-40 SGD.
+- **Cost (estimate by layer passes, not measured):** the teacher is a 4-loop forward without backward (~124 layer passes). The student averages 1.8 loops with recompute and backward (~284). A normal step averages 2.5 loops (~352), so a distill step costs ~1.2x per token (DeepSeek estimates 1.3-1.4x): ~9-10k tok/s, and 50-100M tokens in ~1.5-3 h, ~20-40 SGD.
 - **Expected:** better 1-2 loop quality and a higher self-speculative acceptance rate. 4-loop quality should hold, because the teacher is always at 4 loops; check it.
 - **Afterwards:** repeat the quiz at loops 1/2/4, recall, and the long-range blend if recall dropped.
 

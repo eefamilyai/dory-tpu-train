@@ -197,9 +197,9 @@ The model at 4 loops teaches itself at fewer loops. On 2026-12-31 one loop score
 ```bash
 DORY_DISTILL=1 nohup bash scripts/launch.sh --hours 3 > /workspace/torch_train.log 2>&1 &
 ```
-- Each micro-batch runs the live weights at 4 loops under `no_grad` (the teacher), then the student at 1, 2 or 3 loops (40/40/20%). Loss = CE + 0.5 · KL(teacher ‖ student) on the scored tokens, per 256-token chunk. The log shows `loss` (the CE, comparable with earlier runs) and `kl`.
-- Settings: `DORY_DISTILL_W` (0.5), `DORY_DISTILL_T` (1.0), `DORY_DISTILL_TEACHER_LOOPS` (4), `DORY_DISTILL_STUDENT` (`1:0.4,2:0.4,3:0.2`).
-- Expected cost: the teacher pass is a 4-loop forward without backward, so roughly 20% slower per token than normal training (estimate). Not yet run on a TPU.
+- Each micro-batch runs the live weights at 4 loops under `no_grad` (the teacher), then the student at 1, 2 or 3 loops. Loss = CE + 0.5 · KL(teacher ‖ student) on the scored tokens, per 256-token chunk. 15% of steps are plain 4-loop CE steps with no teacher pass, so the 4-loop path keeps its own training signal. The log shows `loss` (the CE, comparable with earlier runs) and `kl` (averaged over all steps in the window, including the plain ones at 0).
+- Settings: `DORY_DISTILL_W` (0.5), `DORY_DISTILL_T` (1.0), `DORY_DISTILL_TEACHER_LOOPS` (4), `DORY_DISTILL_STUDENT` (`1:0.35,2:0.35,3:0.15,4:0.15`).
+- Expected cost: 1.2-1.4x a normal step per token (our two estimates differ), and ~2 GB more HBM (~15-17 GB of 32) for the teacher's and student's log-probabilities kept per chunk. If HBM is tight, compute the KL in 128-token chunks. Not yet run on a TPU: bench it first (with and without `DORY_DISTILL=1`, `DORY_BENCH_STEPS=20 DORY_BENCH_LOOPS=2`) and check that the first `kl` values are finite and not huge.
 4. Measure after, the same way. Keep the result if 1 and 2 loops improve and 4 loops holds. Then redo the long-range blend and recall check (§8).
 
 ## 9. Delete the VM (stops the bill)

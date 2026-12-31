@@ -96,12 +96,14 @@ HELDOUT_CACHE = os.environ.get("DORY_HELDOUT_CACHE", "/workspace/out/heldout_key
 # student pass at fewer loops, drawn from DORY_DISTILL_STUDENT ("loops:probability,...", the same
 # on every rank). Loss = CE + W * T^2 * KL(teacher || student), both on the scored tokens and
 # computed per 256-token chunk like the CE. "loss" in the log stays the CE; "kl" is logged beside it.
+# Steps drawn at TEACHER_LOOPS or more are plain CE steps (no teacher pass): they keep training the
+# 4-loop path itself, which would otherwise only serve as the teacher and could drift (DeepSeek's review).
 DISTILL = os.environ.get("DORY_DISTILL") == "1"
 DISTILL_W = float(os.environ.get("DORY_DISTILL_W", "0.5"))
 DISTILL_T = float(os.environ.get("DORY_DISTILL_T", "1.0"))
 DISTILL_TEACHER_LOOPS = int(os.environ.get("DORY_DISTILL_TEACHER_LOOPS", "4"))
-DISTILL_STUDENT = [(int(a), float(b)) for a, b in
-                   (x.split(":") for x in os.environ.get("DORY_DISTILL_STUDENT", "1:0.4,2:0.4,3:0.2").split(","))]
+DISTILL_STUDENT = [(int(a), float(b)) for a, b in (x.split(":") for x in os.environ.get(
+    "DORY_DISTILL_STUDENT", "1:0.35,2:0.35,3:0.15,4:0.15").split(","))]
 
 
 def note(rank, msg):
@@ -958,7 +960,8 @@ def main():
                 rows.append(block)
                 masks.append(mask)
             ids = torch.tensor(rows, device=device)
-            if DISTILL:  # teacher: the same weights at more loops, no graph kept
+            distill = DISTILL and loops < DISTILL_TEACHER_LOOPS
+            if distill:  # teacher: the same weights at more loops, no graph kept
                 with torch.no_grad():
                     t_hidden = model(ids, loops=DISTILL_TEACHER_LOOPS)
             hidden = model(ids, loops=loops)
@@ -979,7 +982,7 @@ def main():
                 loss = loss + F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
                                               targets[:, i:j].reshape(-1),
                                               ignore_index=-100, reduction="sum")
-                if DISTILL:
+                if distill:
                     with torch.no_grad():
                         t_logp = F.log_softmax(model.logits(t_hidden[:, i:j]).float() / DISTILL_T, -1)
                     s_logp = F.log_softmax(logits / DISTILL_T, -1)
@@ -987,7 +990,7 @@ def main():
                     kl = kl + (per_tok if weight is None else per_tok * weight[:, i:j]).sum()
             loss = loss / counted
             total = loss
-            if DISTILL:
+            if distill:
                 kl = kl / counted
                 total = loss + DISTILL_W * DISTILL_T ** 2 * kl
                 running_kl += kl.detach()
