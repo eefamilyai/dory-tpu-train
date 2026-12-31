@@ -660,10 +660,10 @@ def heldout_blocks(tok, length, per_source):
     for name, _ in MIX:
         buffer, mbuf, blocks = [], [], []
         for i, row in enumerate(stream(name)):
-            out = render(name, row, tok) if i < 500 else None
-            if out:
-                buffer.extend(out[0])
-                mbuf.extend(out[1])
+            r = render(name, row, tok) if i < 500 else None  # not `out`: that is the result dict
+            if r:
+                buffer.extend(r[0])
+                mbuf.extend(r[1])
             while len(buffer) >= length and len(blocks) < per_source:
                 blocks.append((buffer[:length], mbuf[:length]))
                 buffer, mbuf = buffer[length:], mbuf[length:]
