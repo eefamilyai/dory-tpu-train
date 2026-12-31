@@ -91,6 +91,17 @@ BENCH_GROUP = os.environ.get("DORY_BENCH_GROUP")
 BENCH_GROUP = None if BENCH_GROUP in (None, "", "rot") else BENCH_GROUP
 BENCH_STEPS = int(os.environ.get("DORY_BENCH_STEPS", "0"))
 HELDOUT_CACHE = os.environ.get("DORY_HELDOUT_CACHE", "/workspace/out/heldout_keys")
+# DORY_DISTILL=1 (2026-12-31, the owner's idea; docs/RL_PLAN.md phase 2): loop self-distillation.
+# Each micro-batch runs the live weights at TEACHER_LOOPS under no_grad (the teacher), then the
+# student pass at fewer loops, drawn from DORY_DISTILL_STUDENT ("loops:probability,...", the same
+# on every rank). Loss = CE + W * T^2 * KL(teacher || student), both on the scored tokens and
+# computed per 256-token chunk like the CE. "loss" in the log stays the CE; "kl" is logged beside it.
+DISTILL = os.environ.get("DORY_DISTILL") == "1"
+DISTILL_W = float(os.environ.get("DORY_DISTILL_W", "0.5"))
+DISTILL_T = float(os.environ.get("DORY_DISTILL_T", "1.0"))
+DISTILL_TEACHER_LOOPS = int(os.environ.get("DORY_DISTILL_TEACHER_LOOPS", "4"))
+DISTILL_STUDENT = [(int(a), float(b)) for a, b in
+                   (x.split(":") for x in os.environ.get("DORY_DISTILL_STUDENT", "1:0.4,2:0.4,3:0.2").split(","))]
 
 
 def note(rank, msg):
@@ -866,6 +877,9 @@ def main():
     note(rank, f"data mix {os.environ.get('DORY_MIX', 'v1')}: " + ", ".join(f"{n} {s:.3f}" for n, s in MIX)
          + (" (chat-format sources: assistant tokens only)" if CHAT_FORMAT else ""))
     names, shares = zip(*MIX)
+    if DISTILL:
+        note(rank, f"loop self-distillation: teacher {DISTILL_TEACHER_LOOPS} loops (no_grad), student "
+                   f"{DISTILL_STUDENT}, loss = CE + {DISTILL_W} * T^2 * KL, T = {DISTILL_T}")
     seq_len = args.seq
     next_grow = step + args.seq_grow_steps
 
@@ -888,6 +902,7 @@ def main():
     active, params, optimizer, in_group = None, [], None, 0
     last_save = last_log = train_start = time.time()
     running = torch.zeros((), device=device)
+    running_kl = torch.zeros((), device=device)
     count, run_tokens = 0, 0
     model.train()
     stop = torch.zeros(1, device=device)
@@ -927,6 +942,8 @@ def main():
         # loop, as in NVIDIA's recipe, so one-loop quality is not lost.
         shared = random.Random(step)
         loops = 1 if step % 10 == 0 else shared.randint(1, 4)
+        if DISTILL:
+            loops = shared.choices([n for n, _ in DISTILL_STUDENT], [w for _, w in DISTILL_STUDENT])[0]
         if BENCH_LOOPS:
             loops = BENCH_LOOPS
         # Claude 2026-12-30: recompute costs ~22% of device time; skip it when memory allows
@@ -941,22 +958,40 @@ def main():
                 rows.append(block)
                 masks.append(mask)
             ids = torch.tensor(rows, device=device)
+            if DISTILL:  # teacher: the same weights at more loops, no graph kept
+                with torch.no_grad():
+                    t_hidden = model(ids, loops=DISTILL_TEACHER_LOOPS)
             hidden = model(ids, loops=loops)
             loss = 0.0
+            kl = 0.0
             targets = ids[:, 1:]
+            weight = None
             if CHAT_FORMAT:  # train on assistant tokens only in chat-format blocks
                 keep = torch.tensor(masks, device=device)[:, 1:].bool()
                 targets = torch.where(keep, targets, torch.full_like(targets, -100))
                 counted = keep.sum().clamp(min=1)
+                weight = keep.float()
             else:
                 counted = targets.numel()
             for i in range(0, targets.shape[1], 256):  # lm_head in pieces to save memory
-                logits = model.logits(hidden[:, i:min(i + 256, targets.shape[1])]).float()
+                j = min(i + 256, targets.shape[1])
+                logits = model.logits(hidden[:, i:j]).float()
                 loss = loss + F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
-                                              targets[:, i:i + 256].reshape(-1),
+                                              targets[:, i:j].reshape(-1),
                                               ignore_index=-100, reduction="sum")
+                if DISTILL:
+                    with torch.no_grad():
+                        t_logp = F.log_softmax(model.logits(t_hidden[:, i:j]).float() / DISTILL_T, -1)
+                    s_logp = F.log_softmax(logits / DISTILL_T, -1)
+                    per_tok = F.kl_div(s_logp, t_logp, log_target=True, reduction="none").sum(-1)
+                    kl = kl + (per_tok if weight is None else per_tok * weight[:, i:j]).sum()
             loss = loss / counted
-            (loss / args.accum).backward()
+            total = loss
+            if DISTILL:
+                kl = kl / counted
+                total = loss + DISTILL_W * DISTILL_T ** 2 * kl
+                running_kl += kl.detach()
+            (total / args.accum).backward()
             running += loss.detach()
             count += 1
         for p in params:
@@ -991,6 +1026,8 @@ def main():
             loss_val = round(float(running.item()) / max(count, 1), 4)
             record = {"step": step, "loss": loss_val, "loops": loops, "seq": seq_len,
                       "tokens_total": tokens_done, "tokens_per_s": round(rate), "wall": round(time.time(), 3)}
+            if DISTILL:
+                record["kl"] = round(float(running_kl.item()) / max(count, 1), 4)
             if GC_EVERY:
                 record["gc_ms"] = round(gc_ms)
                 gc_ms = 0.0
@@ -1002,9 +1039,10 @@ def main():
                 pass
             log(record)
             note(rank, str(record))
-            if not math.isfinite(record["loss"]):
+            if not math.isfinite(record["loss"]) or not math.isfinite(record.get("kl", 0.0)):
                 raise RuntimeError("loss became non-finite; stopping before saving bad weights")
             running = torch.zeros((), device=device)
+            running_kl = torch.zeros((), device=device)
             count, last_log = 0, time.time()
         if BENCH_STEPS and step - bench_first >= BENCH_STEPS:
             note(rank, "BENCH_DONE")

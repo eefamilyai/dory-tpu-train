@@ -156,7 +156,13 @@ TPU_VISIBLE_DEVICES=0 PYTHONPATH=/workspace/code/tokamax_dory ~/venv312/bin/pyth
 - Rerun `nopad_test.sh` after any change to tokamax, jax or the kernel settings; the patch is for tokamax 0.0.19 only.
 
 ## 8. Export the model
-Before exporting, check that long context survived (next section).
+Before exporting, check that long context survived (next section), and compare held-out loss (val loss) of the released model, the start state and the save on the same tokens:
+```bash
+VAL_OUT=/tmp/dory/val_cur.json TPU_VISIBLE_DEVICES= JAX_PLATFORMS=cpu DORY_MIX=v3 taskset -c 90-119 nice -n 19 \
+  ~/venv312/bin/python tools/val_loss.py base /workspace/out/last_good_state.pt --loops 2
+```
+- It uses the trainer's own held-out blocks (the first 500 rows of each source, which training skips): 20 blocks of 512 tokens per source, assistant tokens only for chat sources, per-source loss plus means. The blocks are cached, so later runs score the same tokens.
+- The trainer's own closing evaluation crashed in runs launched before commit 55325d3 (a variable-name bug in `heldout_blocks`). The save happens before it, so nothing is lost; use `val_loss.py` instead.
 
 ### Keep the 256K context: long-range blend and recall check
 Dory 2.0 was extended to 256K tokens (50B tokens at 256K, then long-context SFT and RL). Our runs train at 1,024 tokens, which a single v6e-4 can't change: one 256K sequence would need roughly 200 GB of saved activations. Training that short can wear down long-range recall (PRISM, arXiv 2603.17074, saw a 128K score fall from 59 to 6.5), so at the end:
@@ -182,6 +188,19 @@ BUCKET=gs://my-dory-ckpt bash scripts/export.sh
 - It uploads to new names (`final-step<N>/`, `trainer_state_step<N>.pt`, `logs-step<N>/`) and compares CRC32C checksums. It ends with `EXPORT_DONE`, or `EXPORT_FAILED` if the files are still only on the VM.
 - `/workspace/final` is a normal Hugging Face folder: safetensors, config and tokenizer.
 - The base model's licence applies to the weights (see its model card).
+
+## 8b. Loop self-distillation (optional, after the run; docs/RL_PLAN.md phase 2)
+The model at 4 loops teaches itself at fewer loops. On 2026-12-31 one loop scored ARC 0.67 against 0.88 at four, so there is a gap to close.
+1. Put the chosen save in place as the start: `cp <save> /workspace/out/trainer_state.pt` (keep a copy of the old file).
+2. Measure before: `MCQ_LOOPS=1` and `MCQ_LOOPS=4` quizzes, and `val_loss.py <save> --loops 1,2,4`.
+3. Launch with the same script and settings, plus the distillation switch:
+```bash
+DORY_DISTILL=1 nohup bash scripts/launch.sh --hours 3 > /workspace/torch_train.log 2>&1 &
+```
+- Each micro-batch runs the live weights at 4 loops under `no_grad` (the teacher), then the student at 1, 2 or 3 loops (40/40/20%). Loss = CE + 0.5 · KL(teacher ‖ student) on the scored tokens, per 256-token chunk. The log shows `loss` (the CE, comparable with earlier runs) and `kl`.
+- Settings: `DORY_DISTILL_W` (0.5), `DORY_DISTILL_T` (1.0), `DORY_DISTILL_TEACHER_LOOPS` (4), `DORY_DISTILL_STUDENT` (`1:0.4,2:0.4,3:0.2`).
+- Expected cost: the teacher pass is a 4-loop forward without backward, so roughly 20% slower per token than normal training (estimate). Not yet run on a TPU.
+4. Measure after, the same way. Keep the result if 1 and 2 loops improve and 4 loops holds. Then redo the long-range blend and recall check (§8).
 
 ## 9. Delete the VM (stops the bill)
 ```bash
